@@ -245,6 +245,14 @@ class Memoria:
                           (d, tipo, numero_norm)).fetchone()
             return r["archivo"] if r else None
 
+    def actualizar_archivo_comprobante(self, h: str, nuevo_archivo: str) -> bool:
+        """Actualiza el nombre de archivo cuando el comprobante es archivado o renombrado."""
+        if not h or not nuevo_archivo:
+            return False
+        with self._conn() as c:
+            res = c.execute("UPDATE comprobantes SET archivo = ? WHERE hash = ?", (nuevo_archivo, h))
+            return res.rowcount > 0
+
     def registrar_comprobante(self, *, h: str, cuit: Optional[str], tipo: Optional[str], numero_norm: str,
                               fecha: Optional[str], monto: Optional[float], archivo: str, lote: str,
                               proveedor_id: Optional[int]):

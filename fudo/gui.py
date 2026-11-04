@@ -347,6 +347,8 @@ class FudoExtractorGUI:
                     if dest_arch.exists():
                         dest_arch = dir_proc / f"{dest_arch.stem}_{datetime.now().strftime('%H%M%S')}{dest_arch.suffix}"
                     shutil.move(str(arch), str(dest_arch))
+                    if res.hash_sha256:
+                        self.memoria.actualizar_archivo_comprobante(res.hash_sha256, dest_arch.name)
                 except Exception as e:
                     self.root.after(0, self._log, f"    [!] Error al archivar {arch.name}: {e}\n", "dim")
 
@@ -758,6 +760,8 @@ class FudoExtractorGUI:
                         if dest_arch.exists():
                             dest_arch = dir_proc / f"{dest_arch.stem}_{datetime.now().strftime('%H%M%S')}{dest_arch.suffix}"
                         shutil.move(str(arch), str(dest_arch))
+                        if res.hash_sha256:
+                            self.memoria.actualizar_archivo_comprobante(res.hash_sha256, dest_arch.name)
                         detalle += f"    -> Archivo archivado como: {dest_arch.name}\n"
                     except Exception as e:
                         detalle += f"    [!] Error al mover archivo: {e}\n"

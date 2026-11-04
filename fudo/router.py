@@ -74,6 +74,19 @@ class RouterTickets:
             except Exception as e:
                 print(f"    [!] Error al buscar QR en {ruta.name}: {e}")
 
+        # Si el QR fue leído, verificar duplicado fiscal determinístico antes de llamar a la IA
+        if datos_qr:
+            num_norm_qr = normalizar_numero_comprobante(datos_qr.numero)
+            dup_previo = self.memoria.duplicado_fiscal(datos_qr.cuit, datos_qr.tipo_fudo, num_norm_qr)
+            if dup_previo:
+                return ResultadoProcesamiento(
+                    archivo=ruta,
+                    hash_sha256=h,
+                    estado="DUPLICADO",
+                    estrategia="QR_DUPLICADO_FISCAL",
+                    motivos=[f"Factura fiscalmente duplicada (ya registrada en {dup_previo}: CUIT {datos_qr.cuit} {datos_qr.tipo_fudo} {datos_qr.numero})"]
+                )
+
         # 3. Extracción de datos (IA o contingencia OCR)
         extraccion: Optional[ExtraccionComprobante] = None
         estrategia_usada = ""
@@ -417,6 +430,19 @@ class RouterTickets:
                 numero_comprobante=num_comp,
                 archivo=ruta.name
             )
+
+        # Registrar comprobante en la base para recordar duplicados futuros (tanto por hash como por datos fiscales)
+        self.memoria.registrar_comprobante(
+            h=h,
+            cuit=cuit_clean,
+            tipo=tipo_comp,
+            numero_norm=num_norm,
+            fecha=fecha_str,
+            monto=monto_float,
+            archivo=ruta.name,
+            lote=lote_id,
+            proveedor_id=proveedor_id_asoc
+        )
 
         return ResultadoProcesamiento(
             archivo=ruta,

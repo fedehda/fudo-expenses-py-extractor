@@ -55,6 +55,11 @@ def test_memoria_crud_y_senales():
         assert mem.duplicado_fiscal("30709497401", "Factura A", "4-1284") == "ticket1.jpg"
         assert mem.duplicado_fiscal("30709497401", "Factura A", "9-9999") is None
 
+        # Actualización de nombre tras archivo o renombre
+        assert mem.actualizar_archivo_comprobante("hash123", "2026-09-15_Verdulería Central_0004-00001284.jpg") is True
+        assert mem.hash_procesado("hash123") == "2026-09-15_Verdulería Central_0004-00001284.jpg"
+        assert mem.duplicado_fiscal("30709497401", "Factura A", "4-1284") == "2026-09-15_Verdulería Central_0004-00001284.jpg"
+
         # 5. Cola de pendientes
         intentos = mem.marcar_pendiente("hash999", "ticket_error.jpg", "Error 503 IA")
         assert intentos == 1
