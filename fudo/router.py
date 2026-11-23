@@ -4,6 +4,7 @@ ejecuta validaciones determinísticas y prepara las filas para Fudo.
 """
 from dataclasses import dataclass, field
 from datetime import date, datetime
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,17 +16,20 @@ from .huella import Candidato, rankear, senales_de
 from .imagen import abrir_imagen, hash_archivo, optimizar_para_ia
 from .memoria import Memoria
 from .ocr_offline import easyocr_disponible, extraer_con_ocr_offline
+from .precios import extraer_articulos_de_comentario
 from .qr_arca import DatosQR, leer_qr_arca
 from .validaciones import (
+    analizar_saldo_anterior,
     cuit_valido,
+    evaluar_y_prorratear_impuestos,
     formatear_cuit,
     formatear_fecha_fudo,
     normalizar_medio_pago,
     normalizar_numero_comprobante,
     normalizar_texto,
     parsear_fecha,
+    solo_digitos,
     validar_fecha,
-    validar_total,
 )
 
 
@@ -33,7 +37,7 @@ from .validaciones import (
 class ResultadoProcesamiento:
     archivo: Path
     hash_sha256: str
-    estado: str  # "OK", "REVISAR", "DUPLICADO", "PENDIENTE", "ERROR"
+    estado: str  # "OK", "REVISAR", "DUPLICADO", "PENDIENTE", "ERROR", "DESCARTADO"
     estrategia: str  # "QR_ARCA + IA", "QR_ARCA (OFFLINE)", "IA", "OCR_OFFLINE", etc.
     fila_gastos: Optional[Dict[str, Any]] = None  # Las 11 columnas oficiales de Fudo
     fila_revisar: Optional[Dict[str, Any]] = None  # Entrada para la hoja 'Revisar' si requiere atención
@@ -41,6 +45,17 @@ class ResultadoProcesamiento:
     extraccion: Optional[ExtraccionComprobante] = None
     candidatos_huella: List[Candidato] = field(default_factory=list)
     proveedor_id_asociado: Optional[int] = None
+    saldo_anterior: Optional[float] = None
+    saldo_actual: Optional[float] = None
+    monto_con_saldo: Optional[float] = None
+    evidencia_saldo_anterior: Optional[str] = None
+    es_cuenta_corriente: bool = False
+    persistido: bool = False
+    subtotal_neto: Optional[float] = None
+    impuestos_total: float = 0.0
+    impuestos_detalle: Dict[str, Any] = field(default_factory=dict)
+    resumen_impuestos: str = ""
+    fila_impuestos: Optional[Dict[str, Any]] = None
 
 
 class RouterTickets:
@@ -50,7 +65,13 @@ class RouterTickets:
         self.ia = motor_ia
         self.cfg = cfg
 
-    def procesar(self, ruta: Path, lote_id: str, proveedor_fijado: Optional[str] = None) -> ResultadoProcesamiento:
+    def procesar(
+        self,
+        ruta: Path,
+        lote_id: str,
+        proveedor_fijado: Optional[str] = None,
+        deferir_si_revisar: bool = False,
+    ) -> ResultadoProcesamiento:
         h = hash_archivo(ruta)
 
         # 1. Detección de duplicado por contenido exacto (hash SHA-256)
@@ -195,6 +216,20 @@ class RouterTickets:
                 motivos=["No se pudo extraer información del comprobante."]
             )
 
+        # Depuración determinística de saldos anteriores / cuenta corriente antes de huella y totales
+        info_saldo = analizar_saldo_anterior(extraccion, tiene_qr=bool(datos_qr))
+        extraccion.articulos = info_saldo.articulos_limpios
+
+        # Cuadratura tributaria y prorrateo de IVA / internos / percepciones dentro de cada artículo
+        monto_float = round(float(info_saldo.monto_compra_sugerido or 0.0), 2)
+        info_imp = evaluar_y_prorratear_impuestos(
+            extraccion.articulos,
+            monto_float,
+            getattr(extraccion, "impuestos", None),
+        )
+        if info_imp.articulos_con_impuestos:
+            extraccion.articulos = info_imp.articulos_con_impuestos
+
         # 4. Reconciliación del Proveedor y Memoria por Huella
         cuit_clean = extraccion.cuit_emisor if cuit_valido(extraccion.cuit_emisor) else None
         proveedor_final = ""
@@ -282,10 +317,12 @@ class RouterTickets:
             cat_sug, _ = self.catalogo.categoria_valida(extraccion.categoria_fudo_sugerida)
             categoria_final = cat_sug or "Compras y proveedores"
 
-        # Medio de pago fallback
+        # Medio de pago fallback (si es cuenta corriente y no hay medio explícito, sugerir Cta. Cte.)
         medio_ticket = normalizar_medio_pago(extraccion.medio_pago_impreso, self.catalogo.medios_pago)
         if medio_ticket:
             medio_pago_final = medio_ticket
+        elif (info_saldo.es_cuenta_corriente or info_saldo.saldo_anterior is not None) and "Cta. Cte." in self.catalogo.medios_pago:
+            medio_pago_final = "Cta. Cte."
         elif not medio_pago_final:
             medio_pago_final = "Efectivo"
 
@@ -330,15 +367,13 @@ class RouterTickets:
             alertas.append(alerta_fecha)
         fecha_str = formatear_fecha_fudo(fecha_obj) if fecha_obj else date.today().strftime("%d-%m-%Y")
 
-        # C) Monto y coherencia de ítems
-        monto_float = round(float(extraccion.monto_total or 0.0), 2)
+        # C) Monto, saldos anteriores y coherencia tributaria de ítems
+        if info_saldo.alertas:
+            alertas.extend(info_saldo.alertas)
         if monto_float <= 0:
             alertas.append("Monto total es cero o ilegible")
-        else:
-            importes_lineas = [a.importe for a in extraccion.articulos if a.importe is not None]
-            alerta_tot = validar_total(importes_lineas, monto_float)
-            if alerta_tot:
-                alertas.append(alerta_tot)
+        elif info_imp.alerta:
+            alertas.append(info_imp.alerta)
 
         # D) Tipo de comprobante
         tipo_comp = extraccion.tipo_comprobante or "Factura B"
@@ -360,6 +395,10 @@ class RouterTickets:
             elif candidatos_huella and candidatos_huella[0].puntaje < self.cfg.umbral_huella_alto:
                 cand_str = ", ".join(f"{c.nombre} ({c.puntaje:.0%})" for c in candidatos_huella[:2])
                 alertas.append(f"Huella en zona de duda: {cand_str}")
+
+        # G) Baja legibilidad reportada por la IA
+        if getattr(extraccion, "legibilidad", None) == "mala":
+            alertas.append("Legibilidad mala del comprobante (verificar datos extraídos)")
 
         # Si había advertencias en el QR (ej: es Nota de Crédito)
         if datos_qr and datos_qr.advertencias:
@@ -400,51 +439,31 @@ class RouterTickets:
                 "estrategia": estrategia_usada,
             }
 
-        # Guardar automáticamente en memoria si el proveedor es conocido y válido
-        if cuit_clean or (proveedor_final and proveedor_final != self.cfg.proveedor_desconocido):
-            pid_guardado = self.memoria.guardar_proveedor(
-                cuit=cuit_clean,
-                razon_social=extraccion.razon_social,
-                proveedor_fudo=proveedor_final,
-                categoria=categoria_final,
-                caja=caja_final,
-                medio_pago=medio_pago_final,
-                confirmado=False,
-                pid=proveedor_id_asoc
+        fila_impuestos = None
+        if info_imp.impuestos_totales > 0 or info_imp.descuentos > 0:
+            sub_neto_calc = (
+                info_imp.subtotal_neto
+                if info_imp.subtotal_neto is not None
+                else round(monto_float - info_imp.impuestos_totales + info_imp.descuentos, 2)
             )
-            # Guardar señales de huella si se asoció un id
-            if pid_guardado:
-                senales = senales_de(extraccion, cuit_clean)
-                self.memoria.agregar_senales(pid_guardado, senales)
-                proveedor_id_asoc = pid_guardado
+            fila_impuestos = {
+                "fecha": fecha_str,
+                "proveedor": proveedor_final,
+                "tipo_comprobante": tipo_comp,
+                "numero_comprobante": num_comp,
+                "subtotal_neto": sub_neto_calc,
+                "iva_total": info_imp.iva_total,
+                "impuestos_internos": info_imp.impuestos_internos,
+                "percepcion_iva": info_imp.percepcion_iva,
+                "percepcion_iibb": info_imp.percepcion_iibb,
+                "percepcion_municipal": info_imp.percepcion_municipal,
+                "otros_impuestos": info_imp.otros_impuestos,
+                "descuentos": info_imp.descuentos,
+                "impuestos_total": info_imp.impuestos_totales,
+                "monto_total": monto_float,
+            }
 
-        # Guardar artículos en el histórico de precios
-        if extraccion.articulos:
-            self.memoria.guardar_articulos(
-                comprobante_hash=h,
-                fecha=fecha_str,
-                proveedor_id=proveedor_id_asoc,
-                proveedor_nombre=proveedor_final or extraccion.razon_social or "Sin identificar",
-                articulos=extraccion.articulos,
-                tipo_comprobante=tipo_comp,
-                numero_comprobante=num_comp,
-                archivo=ruta.name
-            )
-
-        # Registrar comprobante en la base para recordar duplicados futuros (tanto por hash como por datos fiscales)
-        self.memoria.registrar_comprobante(
-            h=h,
-            cuit=cuit_clean,
-            tipo=tipo_comp,
-            numero_norm=num_norm,
-            fecha=fecha_str,
-            monto=monto_float,
-            archivo=ruta.name,
-            lote=lote_id,
-            proveedor_id=proveedor_id_asoc
-        )
-
-        return ResultadoProcesamiento(
+        res = ResultadoProcesamiento(
             archivo=ruta,
             hash_sha256=h,
             estado=estado_final,
@@ -454,5 +473,215 @@ class RouterTickets:
             motivos=alertas,
             extraccion=extraccion,
             candidatos_huella=candidatos_huella,
-            proveedor_id_asociado=proveedor_id_asoc
+            proveedor_id_asociado=proveedor_id_asoc,
+            saldo_anterior=info_saldo.saldo_anterior,
+            saldo_actual=info_saldo.saldo_actual,
+            monto_con_saldo=info_saldo.monto_con_saldo,
+            evidencia_saldo_anterior=info_saldo.evidencia,
+            es_cuenta_corriente=info_saldo.es_cuenta_corriente,
+            persistido=False,
+            subtotal_neto=info_imp.subtotal_neto,
+            impuestos_total=info_imp.impuestos_totales,
+            impuestos_detalle=info_imp.detalle_dict,
+            resumen_impuestos=info_imp.resumen_texto,
+            fila_impuestos=fila_impuestos,
         )
+
+        # Si el pop-up interactivo está esperando revisar este ticket, diferir escritura en BD hasta que el usuario decida
+        if not (deferir_si_revisar and estado_final == "REVISAR"):
+            self._persistir(res, lote_id=lote_id, confirmado=False, guardar_en_memoria=True)
+
+        return res
+
+    def _persistir(
+        self,
+        res: ResultadoProcesamiento,
+        lote_id: str,
+        confirmado: bool = False,
+        guardar_en_memoria: bool = True,
+        articulos_override: Optional[List[Any]] = None,
+    ) -> None:
+        fila = res.fila_gastos or {}
+        ext = res.extraccion
+        cuit_clean = solo_digitos(ext.cuit_emisor) if ext and cuit_valido(ext.cuit_emisor) else None
+
+        proveedor_final = (fila.get("proveedor") or self.cfg.proveedor_desconocido).strip()
+        categoria_final = (fila.get("categoria") or "Compras y proveedores").strip()
+        caja_final = (fila.get("caja") or "").strip()
+        medio_pago_final = (fila.get("medio_pago") or "Efectivo").strip()
+        fecha_str = fila.get("fecha") or date.today().strftime("%d-%m-%Y")
+        monto_float = round(float(fila.get("monto") or 0.0), 2)
+        tipo_comp = (fila.get("tipo_comprobante") or "Factura B").strip()
+        num_comp = (fila.get("numero_comprobante") or "").strip()
+        num_norm = normalizar_numero_comprobante(num_comp)
+        prov_id_asoc = res.proveedor_id_asociado
+
+        # Guardar automáticamente en memoria si corresponde y el proveedor es válido
+        if guardar_en_memoria and (cuit_clean or (proveedor_final and proveedor_final != self.cfg.proveedor_desconocido)):
+            if prov_id_asoc:
+                prev = self.memoria.obtener(prov_id_asoc)
+                if prev:
+                    nom_prev = normalizar_texto(prev.get("proveedor_fudo") or prev.get("razon_social"))
+                    if nom_prev != normalizar_texto(proveedor_final):
+                        prov_id_asoc = None
+
+            razon_para_guardar = (
+                proveedor_final
+                if (confirmado and not cuit_clean)
+                else (ext.razon_social if ext else proveedor_final)
+            )
+            pid_guardado = self.memoria.guardar_proveedor(
+                cuit=cuit_clean,
+                razon_social=razon_para_guardar,
+                proveedor_fudo=proveedor_final,
+                categoria=categoria_final,
+                caja=caja_final or None,
+                medio_pago=medio_pago_final,
+                confirmado=confirmado,
+                pid=prov_id_asoc,
+            )
+            if pid_guardado and ext:
+                senales = senales_de(ext, cuit_clean)
+                self.memoria.agregar_senales(pid_guardado, senales)
+                prov_id_asoc = pid_guardado
+            elif pid_guardado:
+                prov_id_asoc = pid_guardado
+
+        res.proveedor_id_asociado = prov_id_asoc
+
+        # Guardar artículos en el histórico de precios
+        arts_a_guardar = articulos_override if articulos_override is not None else (ext.articulos if ext else [])
+        if arts_a_guardar:
+            self.memoria.guardar_articulos(
+                comprobante_hash=res.hash_sha256,
+                fecha=fecha_str,
+                proveedor_id=prov_id_asoc,
+                proveedor_nombre=proveedor_final or (ext.razon_social if ext else None) or "Sin identificar",
+                articulos=arts_a_guardar,
+                tipo_comprobante=tipo_comp,
+                numero_comprobante=num_comp,
+                archivo=res.archivo.name,
+            )
+
+        # Registrar comprobante en la base para recordar duplicados futuros y auditar saldos/impuestos
+        imp_det_json = json.dumps(res.impuestos_detalle, ensure_ascii=False) if res.impuestos_detalle else None
+        self.memoria.registrar_comprobante(
+            h=res.hash_sha256,
+            cuit=cuit_clean,
+            tipo=tipo_comp,
+            numero_norm=num_norm,
+            fecha=fecha_str,
+            monto=monto_float,
+            archivo=res.archivo.name,
+            lote=lote_id,
+            proveedor_id=prov_id_asoc,
+            saldo_anterior=res.saldo_anterior,
+            saldo_actual=res.saldo_actual,
+            subtotal_neto=res.subtotal_neto,
+            impuestos_total=res.impuestos_total if res.impuestos_total > 0 else None,
+            impuestos_detalle=imp_det_json,
+        )
+        res.persistido = True
+
+    def persistir_borrador(self, res: ResultadoProcesamiento, lote_id: str) -> ResultadoProcesamiento:
+        """Persiste un resultado diferido sin marcarlo como confirmado (cuando el usuario omite el pop-up)."""
+        if not res.persistido and res.fila_gastos is not None:
+            self._persistir(res, lote_id=lote_id, confirmado=False, guardar_en_memoria=True)
+        return res
+
+    def aplicar_correccion_y_persistir(
+        self,
+        res: ResultadoProcesamiento,
+        correcciones: Dict[str, Any],
+        lote_id: str,
+        recordar_en_memoria: bool = True,
+    ) -> ResultadoProcesamiento:
+        """Aplica correcciones del pop-up interactivo, aprende en memoria.db y marca el ticket como OK."""
+        fila = dict(res.fila_gastos or {})
+        comentario_anterior = fila.get("comentario") or ""
+
+        proveedor = str(correcciones.get("proveedor") or fila.get("proveedor") or self.cfg.proveedor_desconocido).strip()
+        if not proveedor:
+            proveedor = self.cfg.proveedor_desconocido
+
+        categoria = str(correcciones.get("categoria") or fila.get("categoria") or "Compras y proveedores").strip()
+        medio_pago = str(correcciones.get("medio_pago") or fila.get("medio_pago") or "Efectivo").strip()
+        caja = str(correcciones.get("caja") if correcciones.get("caja") is not None else (fila.get("caja") or "")).strip()
+        tipo_comp = str(correcciones.get("tipo_comprobante") or fila.get("tipo_comprobante") or "Factura B").strip()
+        num_comp = str(
+            correcciones.get("numero_comprobante")
+            if correcciones.get("numero_comprobante") is not None
+            else (fila.get("numero_comprobante") or "")
+        ).strip()
+
+        fecha_raw = correcciones.get("fecha") or fila.get("fecha") or date.today().strftime("%d-%m-%Y")
+        fecha_str = formatear_fecha_fudo(fecha_raw) or date.today().strftime("%d-%m-%Y")
+
+        monto_raw = correcciones.get("monto") if correcciones.get("monto") is not None else fila.get("monto", 0.0)
+        try:
+            monto_float = round(float(monto_raw), 2)
+        except (TypeError, ValueError):
+            monto_float = round(float(fila.get("monto") or 0.0), 2)
+
+        comentario_nuevo = str(
+            correcciones.get("comentario") if correcciones.get("comentario") is not None else comentario_anterior
+        ).strip()
+
+        # CUIT corregido o heredado si es válido
+        cuit_corr = solo_digitos(correcciones.get("cuit")) if correcciones.get("cuit") is not None else ""
+        cuit_ext = solo_digitos(res.extraccion.cuit_emisor) if res.extraccion else ""
+        cuit_final = cuit_corr if cuit_valido(cuit_corr) else (cuit_ext if cuit_valido(cuit_ext) else None)
+
+        if res.extraccion:
+            if cuit_final:
+                res.extraccion.cuit_emisor = cuit_final
+            if not res.extraccion.razon_social and proveedor != self.cfg.proveedor_desconocido:
+                res.extraccion.razon_social = proveedor
+
+        if "saldo_anterior" in correcciones:
+            res.saldo_anterior = correcciones["saldo_anterior"]
+        if "saldo_actual" in correcciones:
+            res.saldo_actual = correcciones["saldo_actual"]
+
+        res.fila_gastos = {
+            "fecha": fecha_str,
+            "monto": monto_float,
+            "proveedor": proveedor,
+            "categoria": categoria,
+            "comentario": comentario_nuevo,
+            "tipo_comprobante": tipo_comp,
+            "numero_comprobante": num_comp,
+            "medio_pago": medio_pago,
+            "caja": caja,
+            "fecha_pago": fecha_str,
+            "fecha_vencimiento": fila.get("fecha_vencimiento"),
+        }
+        if res.fila_impuestos is not None:
+            res.fila_impuestos.update({
+                "fecha": fecha_str,
+                "proveedor": proveedor,
+                "tipo_comprobante": tipo_comp,
+                "numero_comprobante": num_comp,
+                "monto_total": monto_float,
+            })
+
+        articulos_override: Optional[List[Any]] = None
+        if comentario_nuevo != comentario_anterior:
+            articulos_override = (
+                extraer_articulos_de_comentario(comentario_nuevo, monto_total=monto_float)
+                if comentario_nuevo
+                else []
+            )
+
+        res.estado = "OK"
+        res.fila_revisar = None
+        res.motivos = []
+
+        self._persistir(
+            res,
+            lote_id=lote_id,
+            confirmado=recordar_en_memoria,
+            guardar_en_memoria=recordar_en_memoria,
+            articulos_override=articulos_override,
+        )
+        return res

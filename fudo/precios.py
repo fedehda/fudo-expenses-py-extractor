@@ -58,6 +58,7 @@ class ItemHistorico:
     tipo_comprobante: Optional[str]
     numero_comprobante: Optional[str]
     archivo: Optional[str]
+    impuestos: Optional[float] = None
 
 
 @dataclass
@@ -235,15 +236,15 @@ def exportar_historico_precios_excel(items_todos: List[ItemHistorico],
     ws_detalle = wb.create_sheet(title="Detalle Histórico")
     headers_detalle = [
         "Fecha", "Proveedor", "Producto Original", "Cantidad",
-        "Unidad", "Precio Unitario", "Importe Total", "Tipo Comprobante",
-        "Número", "Archivo"
+        "Unidad", "Impuestos", "Precio Unitario (c/Imp.)", "Importe Total (c/Imp.)",
+        "Tipo Comprobante", "Número", "Archivo"
     ]
     header_fill_det = PatternFill(start_color="2E4053", end_color="2E4053", fill_type="solid")
     for col_idx, h in enumerate(headers_detalle, start=1):
         c = ws_detalle.cell(row=1, column=col_idx, value=h)
         c.fill = header_fill_det
         c.font = header_font
-        c.alignment = Alignment(horizontal="center" if col_idx in (1, 4, 5, 8, 9) else "left", vertical="center")
+        c.alignment = Alignment(horizontal="center" if col_idx in (1, 4, 5, 9, 10) else "left", vertical="center")
 
     for r_idx, it in enumerate(items_todos, start=2):
         ws_detalle.cell(row=r_idx, column=1, value=it.fecha).alignment = Alignment(horizontal="center")
@@ -251,13 +252,15 @@ def exportar_historico_precios_excel(items_todos: List[ItemHistorico],
         ws_detalle.cell(row=r_idx, column=3, value=it.producto_original)
         ws_detalle.cell(row=r_idx, column=4, value=it.cantidad_numerica or it.cantidad_texto or "-")
         ws_detalle.cell(row=r_idx, column=5, value=it.unidad_medida or "-").alignment = Alignment(horizontal="center")
-        c_pu = ws_detalle.cell(row=r_idx, column=6, value=it.precio_unitario or 0.0)
+        c_imp = ws_detalle.cell(row=r_idx, column=6, value=it.impuestos or 0.0)
+        c_imp.number_format = "$#,##0.00"
+        c_pu = ws_detalle.cell(row=r_idx, column=7, value=it.precio_unitario or 0.0)
         c_pu.number_format = "$#,##0.00"
-        c_tot = ws_detalle.cell(row=r_idx, column=7, value=it.importe_total or 0.0)
+        c_tot = ws_detalle.cell(row=r_idx, column=8, value=it.importe_total or 0.0)
         c_tot.number_format = "$#,##0.00"
-        ws_detalle.cell(row=r_idx, column=8, value=it.tipo_comprobante or "-").alignment = Alignment(horizontal="center")
-        ws_detalle.cell(row=r_idx, column=9, value=it.numero_comprobante or "-").alignment = Alignment(horizontal="center")
-        ws_detalle.cell(row=r_idx, column=10, value=it.archivo or "-")
+        ws_detalle.cell(row=r_idx, column=9, value=it.tipo_comprobante or "-").alignment = Alignment(horizontal="center")
+        ws_detalle.cell(row=r_idx, column=10, value=it.numero_comprobante or "-").alignment = Alignment(horizontal="center")
+        ws_detalle.cell(row=r_idx, column=11, value=it.archivo or "-")
 
     # Ajuste de ancho de columnas en todas las hojas
     for ws in (ws_resumen, ws_alertas, ws_detalle):
@@ -276,8 +279,8 @@ def extraer_articulos_de_comentario(comentario: Optional[str], monto_total: floa
     if not comentario or not str(comentario).strip():
         return []
     texto = str(comentario).strip()
-    # Eliminar prefijos entre corchetes, ej: [Huella 95%] o [REVISAR - OCR LOCAL]
-    texto = re.sub(r"^\[.*?\]\s*", "", texto).strip()
+    # Eliminar prefijos informativos al principio tipo '[Huella 95%] ' o '[REVISAR - OCR LOCAL] '
+    texto = re.sub(r"^(?:\[.*?\]\s*)+", "", texto).strip()
     if not texto:
         return []
 

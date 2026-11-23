@@ -23,7 +23,7 @@ load_dotenv(dotenv_path=BASE_DIR / ".env")
 EXTENSIONES_VALIDAS = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".bmp"}
 
 # Versión del prompt/esquema: invalida la caché de evaluación cuando cambia.
-VERSION_EXTRACCION = "2"
+VERSION_EXTRACCION = "4"
 
 
 def clave_valida(valor: str | None) -> bool:

@@ -210,6 +210,7 @@ def main():
 
     filas_gastos = []
     filas_revisar = []
+    filas_impuestos = []
     archivos_ok = []
     archivos_pendientes = []
     total_monto = 0.0
@@ -249,25 +250,11 @@ def main():
                     res.fila_gastos.get("numero_comprobante")
                 )
 
-                # Registrar en base de comprobantes procesados para evitar futuros duplicados
-                ext = res.extraccion
-                cuit_reg = ext.cuit_emisor if ext else None
-                tipo_reg = res.fila_gastos.get("tipo_comprobante", "")
-                num_reg = res.fila_gastos.get("numero_comprobante", "")
-                from fudo.validaciones import normalizar_numero_comprobante
-                num_norm = normalizar_numero_comprobante(num_reg)
+                if not res.persistido:
+                    router.persistir_borrador(res, lote_id=lote_id)
 
-                memoria.registrar_comprobante(
-                    h=res.hash_sha256,
-                    cuit=cuit_reg,
-                    tipo=tipo_reg,
-                    numero_norm=num_norm,
-                    fecha=res.fila_gastos.get("fecha"),
-                    monto=monto,
-                    archivo=arch.name,
-                    lote=lote_id,
-                    proveedor_id=res.proveedor_id_asociado
-                )
+                if res.fila_impuestos:
+                    filas_impuestos.append(res.fila_impuestos)
 
                 tag_estado = "[OK]" if res.estado == "OK" else "[REVISAR]"
                 prov_str = res.fila_gastos.get("proveedor", "")
@@ -299,7 +286,7 @@ def main():
 
     gestor = GestorExcel(template_path=catalogo.template_file, catalogo=catalogo)
     wb = gestor.crear_workbook(salida_excel)
-    gestor.escribir_lote(wb, filas_gastos, filas_revisar)
+    gestor.escribir_lote(wb, filas_gastos, filas_revisar, filas_impuestos=filas_impuestos)
     wb.save(salida_excel)
     wb.close()
 

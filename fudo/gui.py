@@ -29,6 +29,7 @@ from .precios import (
     normalizar_producto,
 )
 from .imagen import generar_nombre_estandarizado
+from .popup_revision import DecisionRevision, mostrar_dialogo_revision
 from .router import RouterTickets
 
 
@@ -198,6 +199,14 @@ class FudoExtractorGUI:
                                     variable=self.var_renombrar)
         chk_renom.pack(side="left")
 
+        self.var_preguntar_dudas = tk.BooleanVar(value=True)
+        chk_popup = ttk.Checkbutton(
+            opts_frame,
+            text="Preguntar al instante cuando haya dudas (pop-up interactivo con memoria)",
+            variable=self.var_preguntar_dudas,
+        )
+        chk_popup.grid(row=4, column=1, sticky="w", pady=(2, 4))
+
         opts_frame.columnconfigure(1, weight=1)
 
         # Botonera de Acción
@@ -265,12 +274,42 @@ class FudoExtractorGUI:
         self.hilo_proceso = threading.Thread(target=self._worker_procesar, daemon=True)
         self.hilo_proceso.start()
 
+    def _pedir_revision_desde_hilo(self, res, arch: Path, idx: int, total: int) -> DecisionRevision:
+        evento = threading.Event()
+        contenedor: Dict[str, Any] = {}
+
+        def _abrir():
+            try:
+                self.progress.stop()
+                self.lbl_status.config(text=f"Esperando confirmación ({idx}/{total}): {arch.name}")
+                contenedor["decision"] = mostrar_dialogo_revision(
+                    self.root,
+                    res=res,
+                    ruta_archivo=arch,
+                    indice=idx,
+                    total_lote=total,
+                    catalogo=self.catalogo,
+                    memoria=self.memoria,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"    [!] Error al abrir diálogo de revisión: {exc}\n", "error")
+                contenedor["decision"] = DecisionRevision(accion="omitir")
+            finally:
+                self.progress.start(10)
+                self.lbl_status.config(text="Procesando comprobantes...")
+                evento.set()
+
+        self.root.after(0, _abrir)
+        evento.wait()
+        return contenedor.get("decision", DecisionRevision(accion="omitir"))
+
     def _worker_procesar(self):
         dir_in = Path(self.var_dir_in.get())
         dir_out = Path(self.var_dir_out.get())
         dir_out.mkdir(parents=True, exist_ok=True)
         archivar = self.var_archivar.get()
         renombrar = self.var_renombrar.get()
+        preguntar_dudas = self.var_preguntar_dudas.get()
         prov_seleccionado = self.var_fijar_prov.get().strip()
         proveedor_fijado = None
         if prov_seleccionado and not prov_seleccionado.startswith("(Automático"):
@@ -294,23 +333,57 @@ class FudoExtractorGUI:
 
         filas_gastos = []
         filas_revisar = []
+        filas_impuestos = []
         procesados_ok = 0
 
         for idx, arch in enumerate(archivos, start=1):
             msg_inicio = f"[{idx}/{len(archivos)}] Analizando {arch.name}..."
             self.root.after(0, self._log, msg_inicio, "dim")
 
-            res = router.procesar(arch, lote_id=lote_id, proveedor_fijado=proveedor_fijado)
+            res = router.procesar(
+                arch,
+                lote_id=lote_id,
+                proveedor_fijado=proveedor_fijado,
+                deferir_si_revisar=preguntar_dudas,
+            )
+
+            corregido_manual = False
+            if res.estado == "REVISAR" and preguntar_dudas:
+                decision = self._pedir_revision_desde_hilo(res, arch, idx, len(archivos))
+                if decision.accion == "confirmar":
+                    res = router.aplicar_correccion_y_persistir(
+                        res,
+                        decision.correcciones,
+                        lote_id=lote_id,
+                        recordar_en_memoria=decision.recordar_en_memoria,
+                    )
+                    corregido_manual = True
+                elif decision.accion == "omitir_todo":
+                    preguntar_dudas = False
+                    router.persistir_borrador(res, lote_id=lote_id)
+                    self.root.after(0, self._log, " [Omitir resto activado] ", "info")
+                elif decision.accion == "descartar":
+                    res.estado = "DESCARTADO"
+                else:
+                    router.persistir_borrador(res, lote_id=lote_id)
 
             if res.estado == "DUPLICADO":
                 tag = "dim"
                 detalle = f" -> [DUPLICADO] {res.motivos[0] if res.motivos else ''}\n"
+            elif res.estado == "DESCARTADO":
+                tag = "dim"
+                detalle = " -> [DESCARTADO] Omitido por el usuario (no incluido en Excel ni memoria)\n"
             elif res.estado == "OK":
                 tag = "ok"
                 prov = res.fila_gastos.get("proveedor", "") if res.fila_gastos else ""
                 monto = res.fila_gastos.get("monto", 0.0) if res.fila_gastos else 0.0
-                detalle = f" -> [OK] {prov} | ${monto:,.2f}\n"
+                if corregido_manual:
+                    detalle = f" -> [CORREGIDO -> OK] {prov} | ${monto:,.2f} (guardado en memoria)\n"
+                else:
+                    detalle = f" -> [OK] {prov} | ${monto:,.2f}\n"
                 filas_gastos.append(res.fila_gastos)
+                if res.fila_impuestos:
+                    filas_impuestos.append(res.fila_impuestos)
                 procesados_ok += 1
             elif res.estado == "REVISAR":
                 tag = "revisar"
@@ -320,6 +393,8 @@ class FudoExtractorGUI:
                 detalle = f" -> [REVISAR] {prov} | ${monto:,.2f} ({alertas})\n"
                 if res.fila_gastos:
                     filas_gastos.append(res.fila_gastos)
+                if res.fila_impuestos:
+                    filas_impuestos.append(res.fila_impuestos)
                 if res.fila_revisar:
                     filas_revisar.append(res.fila_revisar)
                 procesados_ok += 1
@@ -359,7 +434,7 @@ class FudoExtractorGUI:
             ruta_excel_salida = dir_out / nom_excel
             gestor = GestorExcel(template_path=self.base_dir / "Plantilla-Gastos.xlsx", catalogo=self.catalogo)
             wb = gestor.crear_workbook(ruta_excel_salida)
-            gestor.escribir_lote(wb, filas_gastos, filas_revisar)
+            gestor.escribir_lote(wb, filas_gastos, filas_revisar, filas_impuestos=filas_impuestos)
             wb.save(ruta_excel_salida)
             wb.close()
 
@@ -374,11 +449,25 @@ class FudoExtractorGUI:
         self.btn_iniciar.configure(state="normal")
         self.lbl_status.config(text="Proceso finalizado.")
 
+        # Refrescar desplegables de proveedores aprendidos durante el lote
+        provs_lote = ["(Automático - detectar de cada ticket)"] + sorted(
+            set(self.catalogo.proveedores) | set(self.memoria.listar_nombres_proveedores()),
+            key=str.lower,
+        )
+        if hasattr(self, "combo_lote_prov"):
+            self.combo_lote_prov["values"] = provs_lote
+        if hasattr(self, "_cargar_proveedores_entrenamiento"):
+            self._cargar_proveedores_entrenamiento()
+        if hasattr(self, "combo_ficha_prov"):
+            self.combo_ficha_prov["values"] = self.memoria.listar_proveedores_con_articulos()
+
         if ruta_excel and ruta_excel.exists():
             self.ultimo_excel_generado = ruta_excel
             self.btn_abrir_excel.configure(state="normal")
-            # Refrescar catálogo de precios
+            # Refrescar catálogo de precios y alertas
             self._cargar_datos_precios()
+            if hasattr(self, "_cargar_alertas"):
+                self._cargar_alertas()
             messagebox.showinfo("Proceso Finalizado",
                                 f"Lote completado con éxito.\nExcel generado en:\n{ruta_excel.name}")
 
@@ -867,7 +956,7 @@ class FudoExtractorGUI:
         frame_detalle = ttk.LabelFrame(paned, text=" Historial Cronológico de Compras del Producto Seleccionado ", padding=6)
         paned.add(frame_detalle, weight=2)
 
-        cols_det = ("id", "fecha", "proveedor", "original", "cantidad", "unidad", "precio_unit", "total", "comprobante")
+        cols_det = ("id", "fecha", "proveedor", "original", "cantidad", "unidad", "impuestos", "precio_unit", "total", "comprobante")
         self.tree_detalle = ttk.Treeview(frame_detalle, columns=cols_det, show="headings", selectmode="browse")
 
         self.tree_detalle.heading("id", text="ID")
@@ -876,19 +965,21 @@ class FudoExtractorGUI:
         self.tree_detalle.heading("original", text="Descripción Facturada")
         self.tree_detalle.heading("cantidad", text="Cant.")
         self.tree_detalle.heading("unidad", text="Unidad")
-        self.tree_detalle.heading("precio_unit", text="P. Unitario")
-        self.tree_detalle.heading("total", text="Total")
+        self.tree_detalle.heading("impuestos", text="Impuestos")
+        self.tree_detalle.heading("precio_unit", text="P. Unit. (c/Imp.)")
+        self.tree_detalle.heading("total", text="Total (c/Imp.)")
         self.tree_detalle.heading("comprobante", text="Comprobante")
 
         self.tree_detalle.column("id", width=45, anchor="center")
         self.tree_detalle.column("fecha", width=85, anchor="center")
-        self.tree_detalle.column("proveedor", width=160, anchor="w")
-        self.tree_detalle.column("original", width=210, anchor="w")
-        self.tree_detalle.column("cantidad", width=60, anchor="center")
+        self.tree_detalle.column("proveedor", width=150, anchor="w")
+        self.tree_detalle.column("original", width=200, anchor="w")
+        self.tree_detalle.column("cantidad", width=55, anchor="center")
         self.tree_detalle.column("unidad", width=55, anchor="center")
-        self.tree_detalle.column("precio_unit", width=90, anchor="e")
-        self.tree_detalle.column("total", width=90, anchor="e")
-        self.tree_detalle.column("comprobante", width=120, anchor="w")
+        self.tree_detalle.column("impuestos", width=85, anchor="e")
+        self.tree_detalle.column("precio_unit", width=100, anchor="e")
+        self.tree_detalle.column("total", width=95, anchor="e")
+        self.tree_detalle.column("comprobante", width=115, anchor="w")
 
         scroll_det_y = ttk.Scrollbar(frame_detalle, orient="vertical", command=self.tree_detalle.yview)
         self.tree_detalle.configure(yscrollcommand=scroll_det_y.set)
@@ -969,6 +1060,7 @@ class FudoExtractorGUI:
 
         items = self.memoria.consultar_historico_producto(prod_norm)
         for it in items:
+            imp_txt = f"${it.impuestos:,.2f}" if (it.impuestos and it.impuestos > 0) else "-"
             pu_txt = f"${it.precio_unitario:,.2f}" if it.precio_unitario else "-"
             tot_txt = f"${it.importe_total:,.2f}" if it.importe_total else "-"
             comp_txt = f"{it.tipo_comprobante or ''} {it.numero_comprobante or ''}".strip()
@@ -983,6 +1075,7 @@ class FudoExtractorGUI:
                     it.producto_original,
                     cant_txt,
                     it.unidad_medida or "-",
+                    imp_txt,
                     pu_txt,
                     tot_txt,
                     comp_txt
@@ -1001,12 +1094,13 @@ class FudoExtractorGUI:
         prod_val = vals[3]
         cant_val = vals[4] if vals[4] != "-" else ""
         unid_val = vals[5] if vals[5] != "-" else ""
-        punit_val = vals[6].replace("$", "").replace(",", "").strip() if vals[6] != "-" else ""
-        tot_val = vals[7].replace("$", "").replace(",", "").strip() if vals[7] != "-" else ""
+        imp_val = vals[6].replace("$", "").replace(",", "").strip() if vals[6] != "-" else ""
+        punit_val = vals[7].replace("$", "").replace(",", "").strip() if vals[7] != "-" else ""
+        tot_val = vals[8].replace("$", "").replace(",", "").strip() if vals[8] != "-" else ""
 
         diag = tk.Toplevel(self.root)
         diag.title(f"Editar Compra / Artículo #{art_id}")
-        diag.geometry("460x340")
+        diag.geometry("460x380")
         diag.resizable(False, False)
         diag.transient(self.root)
         diag.grab_set()
@@ -1039,15 +1133,20 @@ class FudoExtractorGUI:
         ent_unid.insert(0, unid_val)
         ent_unid.grid(row=4, column=1, padx=6, pady=4, sticky="ew")
 
-        ttk.Label(f_grid, text="Precio Unitario ($):").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Label(f_grid, text="Impuestos ($):").grid(row=5, column=0, sticky="w", pady=4)
+        ent_imp = ttk.Entry(f_grid, width=32)
+        ent_imp.insert(0, imp_val)
+        ent_imp.grid(row=5, column=1, padx=6, pady=4, sticky="ew")
+
+        ttk.Label(f_grid, text="Precio Unitario ($):").grid(row=6, column=0, sticky="w", pady=4)
         ent_pu = ttk.Entry(f_grid, width=32)
         ent_pu.insert(0, punit_val)
-        ent_pu.grid(row=5, column=1, padx=6, pady=4, sticky="ew")
+        ent_pu.grid(row=6, column=1, padx=6, pady=4, sticky="ew")
 
-        ttk.Label(f_grid, text="Importe Total ($):").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Label(f_grid, text="Importe Total ($):").grid(row=7, column=0, sticky="w", pady=4)
         ent_tot = ttk.Entry(f_grid, width=32)
         ent_tot.insert(0, tot_val)
-        ent_tot.grid(row=6, column=1, padx=6, pady=4, sticky="ew")
+        ent_tot.grid(row=7, column=1, padx=6, pady=4, sticky="ew")
 
         def _guardar_edicion():
             n_desc = ent_desc.get().strip()
@@ -1065,6 +1164,14 @@ class FudoExtractorGUI:
                     c_num = float(raw_c)
                 except ValueError:
                     c_num = None
+
+            imp_num = None
+            raw_imp = ent_imp.get().strip().replace(",", ".")
+            if raw_imp:
+                try:
+                    imp_num = float(raw_imp)
+                except ValueError:
+                    imp_num = None
 
             pu_num = None
             raw_pu = ent_pu.get().strip().replace(",", ".")
@@ -1090,6 +1197,7 @@ class FudoExtractorGUI:
                 unidad_medida=n_unid,
                 precio_unitario=pu_num,
                 importe_total=tot_num,
+                impuestos=imp_num,
                 proveedor_nombre=n_prov,
                 fecha=n_fec
             )

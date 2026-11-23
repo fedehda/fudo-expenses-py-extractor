@@ -70,6 +70,17 @@ class Memoria:
                     proveedor_id INTEGER,
                     creado TIMESTAMP
                 )""")
+            cols_comp = {r["name"] for r in c.execute("PRAGMA table_info(comprobantes)")}
+            if "saldo_anterior" not in cols_comp:
+                c.execute("ALTER TABLE comprobantes ADD COLUMN saldo_anterior REAL")
+            if "saldo_actual" not in cols_comp:
+                c.execute("ALTER TABLE comprobantes ADD COLUMN saldo_actual REAL")
+            if "subtotal_neto" not in cols_comp:
+                c.execute("ALTER TABLE comprobantes ADD COLUMN subtotal_neto REAL")
+            if "impuestos_total" not in cols_comp:
+                c.execute("ALTER TABLE comprobantes ADD COLUMN impuestos_total REAL")
+            if "impuestos_detalle" not in cols_comp:
+                c.execute("ALTER TABLE comprobantes ADD COLUMN impuestos_detalle TEXT")
             c.execute("CREATE INDEX IF NOT EXISTS idx_comp_fiscal ON comprobantes(cuit, tipo, numero_norm)")
             c.execute("""
                 CREATE TABLE IF NOT EXISTS pendientes (
@@ -98,6 +109,9 @@ class Memoria:
                     archivo TEXT,
                     creado TIMESTAMP
                 )""")
+            cols_art = {r["name"] for r in c.execute("PRAGMA table_info(articulos_historico)")}
+            if "impuestos" not in cols_art:
+                c.execute("ALTER TABLE articulos_historico ADD COLUMN impuestos REAL DEFAULT 0")
             c.execute("CREATE INDEX IF NOT EXISTS idx_art_prod_norm ON articulos_historico(producto_normalizado)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_art_prov ON articulos_historico(proveedor_nombre)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_art_fecha ON articulos_historico(fecha)")
@@ -198,6 +212,18 @@ class Memoria:
             """).fetchall()
             return [dict(r) for r in rows]
 
+    def listar_nombres_proveedores(self) -> List[str]:
+        """Devuelve todos los nombres de proveedores conocidos en memoria SQLite."""
+        nombres = set()
+        with self._conn() as c:
+            rows = c.execute("SELECT proveedor_fudo, razon_social FROM proveedores_memoria").fetchall()
+            for r in rows:
+                for col in ("proveedor_fudo", "razon_social"):
+                    val = (r[col] or "").strip()
+                    if val and val not in ("Sin identificar", "Proveedor No Identificado"):
+                        nombres.add(val)
+        return sorted(nombres, key=str.lower)
+
     def consultar_senales_proveedor(self, pid: int) -> List[Dict[str, Any]]:
         """Devuelve la lista detallada de señales aprendidas para un proveedor."""
         with self._conn() as c:
@@ -253,16 +279,28 @@ class Memoria:
             res = c.execute("UPDATE comprobantes SET archivo = ? WHERE hash = ?", (nuevo_archivo, h))
             return res.rowcount > 0
 
+    def obtener_comprobante(self, h: str) -> Optional[Dict[str, Any]]:
+        with self._conn() as c:
+            r = c.execute("SELECT * FROM comprobantes WHERE hash = ?", (h,)).fetchone()
+            return dict(r) if r else None
+
     def registrar_comprobante(self, *, h: str, cuit: Optional[str], tipo: Optional[str], numero_norm: str,
                               fecha: Optional[str], monto: Optional[float], archivo: str, lote: str,
-                              proveedor_id: Optional[int]):
+                              proveedor_id: Optional[int],
+                              saldo_anterior: Optional[float] = None,
+                              saldo_actual: Optional[float] = None,
+                              subtotal_neto: Optional[float] = None,
+                              impuestos_total: Optional[float] = None,
+                              impuestos_detalle: Optional[str] = None):
         d = solo_digitos(cuit)
         with self._conn() as c:
             c.execute("""INSERT OR REPLACE INTO comprobantes
-                (hash, cuit, tipo, numero_norm, fecha, monto, archivo, lote, proveedor_id, creado)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (hash, cuit, tipo, numero_norm, fecha, monto, archivo, lote, proveedor_id, creado,
+                 saldo_anterior, saldo_actual, subtotal_neto, impuestos_total, impuestos_detalle)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                       (h, d if len(d) == 11 else None, tipo, numero_norm, fecha, monto, archivo, lote,
-                       proveedor_id, datetime.now().isoformat(timespec="seconds")))
+                       proveedor_id, datetime.now().isoformat(timespec="seconds"),
+                       saldo_anterior, saldo_actual, subtotal_neto, impuestos_total, impuestos_detalle))
             c.execute("DELETE FROM pendientes WHERE hash = ?", (h,))
 
     # ------------------------------------------------------------------ cola de pendientes
@@ -299,6 +337,7 @@ class Memoria:
                     unidad = art.get("unidad_medida")
                     p_unit = art.get("precio_unitario")
                     imp = art.get("importe")
+                    imp_trib = art.get("impuestos")
                 else:
                     desc = getattr(art, "descripcion", "") or ""
                     cant_txt = getattr(art, "cantidad", None)
@@ -306,24 +345,26 @@ class Memoria:
                     unidad = getattr(art, "unidad_medida", None)
                     p_unit = getattr(art, "precio_unitario", None)
                     imp = getattr(art, "importe", None)
+                    imp_trib = getattr(art, "impuestos", None)
 
                 if not desc.strip():
                     continue
                 prod_norm = normalizar_producto(desc)
                 p_unit_final = inferir_precio_unitario(imp, cant_num, p_unit)
+                imp_trib_val = round(float(imp_trib or 0.0), 2)
 
                 c.execute("""
                     INSERT INTO articulos_historico (
                         comprobante_hash, fecha, proveedor_id, proveedor_nombre,
                         producto_original, producto_normalizado, cantidad_texto,
                         cantidad_numerica, unidad_medida, precio_unitario,
-                        importe_total, tipo_comprobante, numero_comprobante,
+                        importe_total, impuestos, tipo_comprobante, numero_comprobante,
                         archivo, creado
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     comprobante_hash, fecha, proveedor_id, proveedor_nombre or "Sin identificar",
                     desc.strip(), prod_norm, cant_txt, cant_num, unidad,
-                    p_unit_final, imp, tipo_comprobante, numero_comprobante,
+                    p_unit_final, imp, imp_trib_val, tipo_comprobante, numero_comprobante,
                     archivo, ahora
                 ))
                 guardados += 1
@@ -387,6 +428,7 @@ class Memoria:
                                       unidad_medida: Optional[str] = None,
                                       precio_unitario: Optional[float] = None,
                                       importe_total: Optional[float] = None,
+                                      impuestos: Optional[float] = None,
                                       proveedor_nombre: Optional[str] = None,
                                       fecha: Optional[str] = None) -> bool:
         """Actualiza puntualmente los datos de una compra histórica ya indexada."""
@@ -402,6 +444,7 @@ class Memoria:
             cant_n = cantidad_numerica if cantidad_numerica is not None else row["cantidad_numerica"]
             unid = unidad_medida if unidad_medida is not None else row["unidad_medida"]
             imp = importe_total if importe_total is not None else row["importe_total"]
+            imp_trib = impuestos if impuestos is not None else (row["impuestos"] if "impuestos" in row.keys() else 0.0)
             p_unit = precio_unitario if precio_unitario is not None else row["precio_unitario"]
             p_unit_final = inferir_precio_unitario(imp, cant_n, p_unit)
             prov = proveedor_nombre if proveedor_nombre is not None else row["proveedor_nombre"]
@@ -416,10 +459,11 @@ class Memoria:
                     unidad_medida = ?,
                     precio_unitario = ?,
                     importe_total = ?,
+                    impuestos = ?,
                     proveedor_nombre = ?,
                     fecha = ?
                 WHERE id = ?
-            """, (orig, prod_norm, cant_t, cant_n, unid, p_unit_final, imp, prov, fec, articulo_id))
+            """, (orig, prod_norm, cant_t, cant_n, unid, p_unit_final, imp, imp_trib, prov, fec, articulo_id))
             return True
 
     def eliminar_articulo_historico(self, articulo_id: int) -> bool:
@@ -503,7 +547,8 @@ class Memoria:
                     importe_total=r["importe_total"],
                     tipo_comprobante=r["tipo_comprobante"],
                     numero_comprobante=r["numero_comprobante"],
-                    archivo=r["archivo"]
+                    archivo=r["archivo"],
+                    impuestos=r["impuestos"] if "impuestos" in r.keys() else 0.0,
                 ) for r in rows
             ]
 
@@ -548,7 +593,8 @@ class Memoria:
                     importe_total=r["importe_total"],
                     tipo_comprobante=r["tipo_comprobante"],
                     numero_comprobante=r["numero_comprobante"],
-                    archivo=r["archivo"]
+                    archivo=r["archivo"],
+                    impuestos=r["impuestos"] if "impuestos" in r.keys() else 0.0,
                 ) for r in rows
             ]
 

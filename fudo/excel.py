@@ -40,6 +40,23 @@ COLUMNAS_REVISAR = [
     "Estrategia Usada",
 ]
 
+COLUMNAS_IMPUESTOS = [
+    "Fecha",
+    "Proveedor",
+    "Tipo de comprobante",
+    "Número de comprobante",
+    "Subtotal Neto",
+    "IVA",
+    "Imp. Internos",
+    "Percep. IVA",
+    "Percep. IIBB / DGR",
+    "Percep. Municipal",
+    "Otros Impuestos",
+    "Descuentos",
+    "Total Impuestos",
+    "Total Factura",
+]
+
 
 class GestorExcel:
     def __init__(self, template_path: Optional[Path], catalogo: CatalogoFudo):
@@ -80,7 +97,13 @@ class GestorExcel:
 
         return wb
 
-    def escribir_lote(self, wb: openpyxl.Workbook, filas_gastos: List[Dict[str, Any]], filas_revisar: List[Dict[str, Any]]):
+    def escribir_lote(
+        self,
+        wb: openpyxl.Workbook,
+        filas_gastos: List[Dict[str, Any]],
+        filas_revisar: List[Dict[str, Any]],
+        filas_impuestos: Optional[List[Dict[str, Any]]] = None,
+    ):
         # 1. Hoja Gastos (11 columnas oficiales)
         if "Gastos" not in wb.sheetnames:
             ws_gastos = wb.create_sheet(title="Gastos")
@@ -140,6 +163,65 @@ class GestorExcel:
                 max_len = max(len(str(cell.value or "")) for cell in col)
                 col_letter = get_column_letter(col[0].column)
                 ws_rev.column_dimensions[col_letter].width = min(max(max_len + 2, 12), 40)
+
+        # 3. Hoja Impuestos (desglose tributario de facturas con IVA / internos / percepciones)
+        if filas_impuestos:
+            if "Impuestos" in wb.sheetnames:
+                ws_imp = wb["Impuestos"]
+            else:
+                ws_imp = wb.create_sheet(title="Impuestos")
+
+            imp_fill = PatternFill(start_color="1B4F72", end_color="1B4F72", fill_type="solid")
+            imp_font = Font(bold=True, color="FFFFFF")
+
+            for col_idx, col_name in enumerate(COLUMNAS_IMPUESTOS, start=1):
+                cell = ws_imp.cell(row=1, column=col_idx, value=col_name)
+                cell.fill = imp_fill
+                cell.font = imp_font
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+            claves_num = [
+                ("subtotal_neto", 5),
+                ("iva_total", 6),
+                ("impuestos_internos", 7),
+                ("percepcion_iva", 8),
+                ("percepcion_iibb", 9),
+                ("percepcion_municipal", 10),
+                ("otros_impuestos", 11),
+                ("descuentos", 12),
+                ("impuestos_total", 13),
+                ("monto_total", 14),
+            ]
+            totales = {k: 0.0 for k, _ in claves_num}
+
+            for idx, imp_data in enumerate(filas_impuestos, start=2):
+                ws_imp.cell(row=idx, column=1, value=formatear_fecha_fudo(imp_data.get("fecha", ""))).alignment = Alignment(horizontal="center")
+                ws_imp.cell(row=idx, column=2, value=imp_data.get("proveedor", ""))
+                ws_imp.cell(row=idx, column=3, value=imp_data.get("tipo_comprobante", "")).alignment = Alignment(horizontal="center")
+                ws_imp.cell(row=idx, column=4, value=imp_data.get("numero_comprobante", "")).alignment = Alignment(horizontal="center")
+                for clave, col_num in claves_num:
+                    val = round(float(imp_data.get(clave) or 0.0), 2)
+                    totales[clave] = round(totales[clave] + val, 2)
+                    c_val = ws_imp.cell(row=idx, column=col_num, value=val)
+                    c_val.number_format = "$#,##0.00"
+
+            fila_tot = len(filas_impuestos) + 2
+            tot_fill = PatternFill(start_color="EAEDED", end_color="EAEDED", fill_type="solid")
+            tot_font = Font(bold=True, color="1B4F72")
+            ws_imp.cell(row=fila_tot, column=1, value="TOTALES").font = tot_font
+            for col_idx in range(1, 5):
+                ws_imp.cell(row=fila_tot, column=col_idx).fill = tot_fill
+                ws_imp.cell(row=fila_tot, column=col_idx).font = tot_font
+            for clave, col_num in claves_num:
+                c_tot = ws_imp.cell(row=fila_tot, column=col_num, value=totales[clave])
+                c_tot.number_format = "$#,##0.00"
+                c_tot.fill = tot_fill
+                c_tot.font = tot_font
+
+            for col in ws_imp.columns:
+                max_len = max(len(str(cell.value or "")) for cell in col)
+                col_letter = get_column_letter(col[0].column)
+                ws_imp.column_dimensions[col_letter].width = min(max(max_len + 3, 13), 36)
 
 
 def aprender_de_excel(ruta_excel: Path, memoria: Memoria, catalogo: Optional[CatalogoFudo] = None) -> Dict[str, Any]:

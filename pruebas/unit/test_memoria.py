@@ -49,11 +49,18 @@ def test_memoria_crud_y_senales():
             monto=45000.0,
             archivo="ticket1.jpg",
             lote="lote1",
-            proveedor_id=pid
+            proveedor_id=pid,
+            saldo_anterior=120000.0,
+            saldo_actual=165000.0,
         )
         assert mem.hash_procesado("hash123") == "ticket1.jpg"
         assert mem.duplicado_fiscal("30709497401", "Factura A", "4-1284") == "ticket1.jpg"
         assert mem.duplicado_fiscal("30709497401", "Factura A", "9-9999") is None
+        comp = mem.obtener_comprobante("hash123")
+        assert comp is not None
+        assert comp["saldo_anterior"] == 120000.0
+        assert comp["saldo_actual"] == 165000.0
+        assert "Verdulería Central" in mem.listar_nombres_proveedores()
 
         # Actualización de nombre tras archivo o renombre
         assert mem.actualizar_archivo_comprobante("hash123", "2026-09-15_Verdulería Central_0004-00001284.jpg") is True

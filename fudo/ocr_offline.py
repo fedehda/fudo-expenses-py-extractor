@@ -80,6 +80,20 @@ def ejecutar_ocr_imagen(img: Image.Image) -> str:
     return ""
 
 
+def _parsear_monto_ar(raw: Optional[str]) -> Optional[float]:
+    if not raw:
+        return None
+    t = raw.strip()
+    if "," in t and "." in t:
+        t = t.replace(".", "").replace(",", ".")
+    elif "," in t:
+        t = t.replace(",", ".")
+    try:
+        return round(float(t), 2)
+    except ValueError:
+        return None
+
+
 def extraer_con_ocr_offline(ruta: Path, img: Image.Image) -> ExtraccionComprobante:
     """Extrae CUIT, total, fecha y señales mediante OCR local y expresiones regulares."""
     texto = ejecutar_ocr_imagen(img)
@@ -147,7 +161,32 @@ def extraer_con_ocr_offline(ruta: Path, img: Image.Image) -> ExtraccionComproban
     if m_num:
         num_comp = f"{m_num.group(1)}-{m_num.group(2)}"
 
-    # 6. Huella (teléfonos, alias, etc.)
+    # 6. Saldos anteriores / cuenta corriente (si aparecen al pie)
+    saldo_anterior = None
+    evidencia_saldo = None
+    m_saldo_ant = re.search(
+        r"(?im)^.*?\b(?:saldo\s*ant(?:erior)?|deuda\s*ant(?:erior)?|ven[ií]a)[\s\:\$]*([\d\.\,]+).*$",
+        texto,
+    )
+    if m_saldo_ant:
+        saldo_anterior = _parsear_monto_ar(m_saldo_ant.group(1))
+        evidencia_saldo = m_saldo_ant.group(0).strip()[:160]
+
+    saldo_actual = None
+    m_saldo_act = re.search(
+        r"(?im)\b(?:saldo\s*actual|nuevo\s*saldo)[\s\:\$]*([\d\.\,]+)",
+        texto,
+    )
+    if m_saldo_act:
+        saldo_actual = _parsear_monto_ar(m_saldo_act.group(1))
+
+    es_cta_cte = bool(
+        re.search(r"(?i)\b(?:cuenta\s*corriente|cta\.?\s*cte\.?)\b", texto)
+        or (saldo_anterior is not None and saldo_anterior != 0)
+        or (saldo_actual is not None and saldo_actual != 0)
+    )
+
+    # 7. Huella (teléfonos, alias, etc.)
     telefonos = re.findall(r'\b(?:11|\d{3,4})[\s\-]?\d{3,4}[\s\-]?\d{4}\b', texto)
     alias_cbu = re.findall(r'(?i)\b(?:alias|cbu|cvu)[\s\:]+([a-zA-Z0-9\.\_]{6,22})\b', texto)
 
@@ -170,6 +209,10 @@ def extraer_con_ocr_offline(ruta: Path, img: Image.Image) -> ExtraccionComproban
         articulos=articulos_obj,
         categoria_fudo_sugerida=None,
         medio_pago_impreso=None,
+        es_cuenta_corriente=es_cta_cte,
+        saldo_anterior=saldo_anterior,
+        saldo_actual=saldo_actual,
+        evidencia_saldo_anterior=evidencia_saldo,
         huella=Huella(
             telefonos=telefonos[:3],
             alias_cbu=alias_cbu[:2],

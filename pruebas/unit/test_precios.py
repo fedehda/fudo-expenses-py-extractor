@@ -163,6 +163,13 @@ def test_extraer_articulos_de_comentario():
     assert items2[0]["importe"] == 25000.0
     assert items2[0]["precio_unitario"] == 25000.0
 
+    # Comentario con múltiples prefijos entre corchetes
+    com_multi = "[FALLBACK OPENAI] [Saldo ant. excl.] 4 kg Café ($20,000.00)"
+    items_multi = extraer_articulos_de_comentario(com_multi)
+    assert len(items_multi) == 1
+    assert items_multi[0]["descripcion"] == "Café"
+    assert items_multi[0]["importe"] == 20000.0
+
     # Comentario plano
     com3 = "Artículos varios de limpieza"
     items3 = extraer_articulos_de_comentario(com3, monto_total=8500.0)

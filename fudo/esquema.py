@@ -23,6 +23,23 @@ class Articulo(BaseModel):
     unidad_medida: Optional[str] = Field(None, description="Unidad de medida: kg, g, lts, ml, un, cajon, bolsa, pack, etc.")
     precio_unitario: Optional[float] = Field(None, description="Precio unitario de la línea si figura o si se puede deducir.")
     importe: Optional[float] = Field(None, description="Importe total de la línea (cantidad x precio), si figura.")
+    impuestos: Optional[float] = Field(None, description="Impuestos y percepciones atribuibles a esta línea, si se discriminan.")
+
+
+class DesgloseImpuestos(BaseModel):
+    """Desglose tributario al pie del comprobante (IVA, internos, percepciones y descuentos)."""
+    subtotal_neto: Optional[float] = Field(None, description="Subtotal neto gravado antes de IVA/impuestos si figura.")
+    iva_total: Optional[float] = Field(None, description="Suma total de IVA discriminado (21%, 10.5%, 27%, etc.).")
+    impuestos_internos: Optional[float] = Field(None, description="Impuestos internos nacionales (bebidas, azúcar, tabaco, etc.) si figuran al pie.")
+    percepcion_iva: Optional[float] = Field(None, description="Percepciones de IVA (RG AFIP/ARCA) al pie.")
+    percepcion_iibb: Optional[float] = Field(None, description="Percepciones de Ingresos Brutos / DGR / Rentas provinciales al pie.")
+    percepcion_municipal: Optional[float] = Field(None, description="Percepciones o tasas municipales al pie (ej. Percepc. Mun).")
+    otros_impuestos: Optional[float] = Field(None, description="Otros impuestos, tasas o sellados discriminados al pie.")
+    descuentos: Optional[float] = Field(None, description="Descuentos o bonificaciones globales (valor positivo) restados del total.")
+    importes_articulos_incluyen_iva: Optional[bool] = Field(
+        None,
+        description="True si el importe de cada artículo en 'articulos' YA incluye IVA/imp. interno (ej. facturas donde la suma de líneas iguala un SUBTOTAL mayor al Subtotal Neto); False si son importes netos sin IVA."
+    )
 
 
 class Huella(BaseModel):
@@ -53,9 +70,32 @@ class ExtraccionComprobante(BaseModel):
     fecha_emision: Optional[str] = Field(None, description="Fecha de emisión YYYY-MM-DD.")
     tipo_comprobante: Optional[str] = Field(None, description="Uno de: Factura A, Factura B, Factura C, Recibo, Remito.")
     numero_comprobante: Optional[str] = Field(None, description="Número tal como figura, ej. 00003-00012345.")
-    monto_total: Optional[float] = Field(None, description="Importe TOTAL final del comprobante.")
-    articulos: List[Articulo] = Field(default_factory=list, description="Cada línea de producto/servicio.")
+    monto_total: Optional[float] = Field(
+        None,
+        description="Importe TOTAL únicamente de ESTA compra/comprobante (con IVA, percepciones y descuentos, EXCLUYENDO saldos anteriores o deuda previa)."
+    )
+    articulos: List[Articulo] = Field(
+        default_factory=list,
+        description="Cada línea de producto/servicio comprado hoy. NO incluir líneas de 'Saldo anterior', 'Deuda previa', 'Entrega', 'Pago a cuenta' ni 'Saldo actual'."
+    )
     categoria_fudo_sugerida: Optional[str] = Field(None, description="Categoría exacta de la lista de Fudo.")
     medio_pago_impreso: Optional[str] = Field(None, description="Medio de pago SOLO si está impreso o escrito.")
+    es_cuenta_corriente: bool = Field(
+        False,
+        description="True si el comprobante indica cuenta corriente (Cta. Cte., a cuenta, saldo anterior/actual)."
+    )
+    saldo_anterior: Optional[float] = Field(
+        None,
+        description="Importe del saldo o deuda anterior arrastrado de facturas previas (NO es parte de la compra actual). Null si no figura."
+    )
+    saldo_actual: Optional[float] = Field(
+        None,
+        description="Saldo total acumulado impreso al pie (compra actual + saldo anterior - entregas), si figura."
+    )
+    evidencia_saldo_anterior: Optional[str] = Field(
+        None,
+        description="Texto literal del comprobante donde aparece el saldo anterior o el resumen de cuenta corriente."
+    )
+    impuestos: DesgloseImpuestos = Field(default_factory=DesgloseImpuestos)
     huella: Huella = Field(default_factory=Huella)
     legibilidad: Optional[str] = Field(None, description="'buena', 'regular' o 'mala'.")

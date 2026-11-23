@@ -102,8 +102,13 @@ def construir_prompt(
         "- tiene_nombre_emisor = false si no hay nombre ni razón social del vendedor impresa o sellada.",
         "- Fechas en YYYY-MM-DD. Los comprobantes argentinos usan DD/MM/AAAA.",
         "- Importes: el punto es separador de miles y la coma decimal (1.234,50 = 1234.50).",
-        "- monto_total = importe FINAL a pagar (con IVA, percepciones y descuentos).",
+        "- monto_total = importe TOTAL únicamente de ESTA compra/comprobante (con IVA, percepciones y descuentos), EXCLUYENDO saldos anteriores o deudas previas.",
+        "- CUENTA CORRIENTE Y SALDOS ANTERIORES: Si el comprobante menciona 'Saldo anterior', 'Saldo ant.', 'Deuda anterior', 'Venía', 'Saldo previo', 'Saldo actual' o 'Nuevo saldo': poné es_cuenta_corriente=true, registrá ese monto en saldo_anterior (y el acumulado final en saldo_actual si figura) y copiá la línea literal en evidencia_saldo_anterior.",
         "- articulos: una entrada por línea con descripción legible, cantidad con texto, cantidad_numerica (ej: 1.5, 10.0), unidad_medida (kg, g, lts, un, pack, cajon), precio_unitario e importe de la línea.",
+        "- NUNCA incluyas 'Saldo anterior', 'Deuda anterior', 'Entrega', 'Pago a cuenta' ni 'Saldo actual' como un elemento dentro de articulos.",
+        "- IMPUESTOS Y PERCEPCIONES (impuestos): Si el comprobante discrimina tributos al pie (Facturas A/B, bebidas, distribuidoras como Coca-Cola/Arca Continental), completá subtotal_neto, iva_total (sumando 21%/10.5%/27%), impuestos_internos, percepcion_iva, percepcion_iibb (Percep. DGR / Ingresos Brutos / Rentas), percepcion_municipal (Percep. Mun. / tasas municipales), otros_impuestos y descuentos (valor positivo).",
+        "- Indicá impuestos.importes_articulos_incluyen_iva = true si la columna de importe total de cada artículo YA incluye IVA y/o impuestos internos (ej. facturas donde los ítems suman el SUBTOTAL con IVA y solo quedan percepciones afuera), o false si los ítems son netos sin impuestos.",
+        "- NUNCA pongas líneas de impuestos/percepciones (IVA, IIBB, DGR, Imp. Interno, Percepción Municipal) como elementos dentro de articulos; van únicamente en impuestos.",
         "- tipo_comprobante: solo uno de " + ", ".join(catalogo.tipos_comprobante) + ". Remito/presupuesto/ticket a mano -> Remito.",
         "- medio_pago_impreso: SOLO si está escrito en el comprobante; si no, null.",
         "- huella: copiá TODO dato que identifique al emisor aunque no haya nombre: teléfonos/WhatsApp, alias/CBU/CVU, "
@@ -126,7 +131,7 @@ def construir_prompt(
                       + "; ".join(catalogo.proveedores[:200]))
     if contexto_qr:
         partes += ["", "DATOS YA VERIFICADOS POR EL QR DE ARCA (son correctos, no los contradigas): " + contexto_qr,
-                   "Concentrate en artículos, medio de pago, razón social, categoría y huella."]
+                   "Concentrate en artículos, medio de pago, razón social, categoría, huella, extraé el desglose de impuestos/percepciones al pie (IVA, IIBB/DGR, internos, municipales), y si al pie figura un recuadro no fiscal de saldo anterior / cuenta corriente informalo en saldo_anterior/saldo_actual sin contradecir el total del QR."]
     if texto_ocr:
         partes += ["", "Texto leído por OCR local (puede tener errores, usalo solo como ayuda para números y nombres):",
                    texto_ocr[:4000]]
