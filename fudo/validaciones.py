@@ -11,6 +11,50 @@ def solo_digitos(texto: Optional[str]) -> str:
     return "".join(ch for ch in str(texto or "") if ch.isdigit())
 
 
+_RE_MILES_PUNTO = re.compile(r"^-?\d{1,3}(?:\.\d{3})+$")
+_RE_MILES_COMA = re.compile(r"^-?\d{1,3}(?:,\d{3})+$")
+
+
+def parsear_monto_ar(valor: Any) -> Optional[float]:
+    """Parsea importes argentinos/internacionales sin confundir '.' de miles ('15.000') con decimal."""
+    if valor is None:
+        return None
+    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        return round(float(valor), 2)
+
+    t = str(valor).replace("$", "").replace("\u00a0", "").replace(" ", "").strip()
+    if not t:
+        return None
+
+    # Mantener solo signos, dígitos, puntos y comas
+    if "." in t and "," in t:
+        if t.rfind(".") > t.rfind(","):
+            # US: 15,000.50
+            t = t.replace(",", "")
+        else:
+            # AR: 15.000,50
+            t = t.replace(".", "").replace(",", ".")
+    elif "." in t:
+        if _RE_MILES_PUNTO.match(t):
+            # Ej: '15.000' o '1.250.000' -> separador de miles argentino
+            t = t.replace(".", "")
+        elif t.count(".") > 1:
+            t = t.replace(".", "")
+    elif "," in t:
+        if _RE_MILES_COMA.match(t):
+            # Ej: '15,000' -> separador de miles US
+            t = t.replace(",", "")
+        elif t.count(",") > 1:
+            t = t.replace(",", "")
+        else:
+            t = t.replace(",", ".")
+
+    try:
+        return round(float(t), 2)
+    except ValueError:
+        return None
+
+
 def cuit_valido(cuit: Optional[str]) -> bool:
     """Dígito verificador módulo 11 de CUIT/CUIL."""
     d = solo_digitos(cuit)

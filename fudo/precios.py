@@ -4,13 +4,14 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from .validaciones import parsear_fecha
+from .validaciones import parsear_fecha, parsear_monto_ar
 
 
 def normalizar_producto(texto: Optional[str]) -> str:
@@ -31,11 +32,18 @@ def normalizar_producto(texto: Optional[str]) -> str:
 
 def inferir_precio_unitario(importe: Optional[float], cantidad_num: Optional[float],
                             precio_unit_existente: Optional[float]) -> Optional[float]:
-    """Calcula o valida el precio unitario de una línea."""
-    if precio_unit_existente is not None and precio_unit_existente > 0:
-        return round(float(precio_unit_existente), 2)
+    """Calcula o valida el precio unitario de una línea, corrigiendo inconsistencias contra importe/cantidad."""
+    calc = None
     if importe is not None and importe > 0 and cantidad_num is not None and cantidad_num > 0:
-        return round(float(importe) / float(cantidad_num), 2)
+        calc = round(float(importe) / float(cantidad_num), 2)
+
+    if precio_unit_existente is not None and precio_unit_existente > 0:
+        pu = round(float(precio_unit_existente), 2)
+        if calc is not None and calc > 0 and abs(pu - calc) / calc > 0.15:
+            return calc
+        return pu
+    if calc is not None:
+        return calc
     if importe is not None and importe > 0:
         return round(float(importe), 2)
     return None
@@ -77,6 +85,37 @@ class ResumenProducto:
     peor_proveedor: str = ""
     total_compras: int = 0
     proveedores: List[str] = field(default_factory=list)
+    precio_promedio: float = 0.0
+    precio_mediana: float = 0.0
+    gasto_total: float = 0.0
+    cantidad_anomalias: int = 0
+
+
+def _filtrar_outliers_escala(con_precio: List[ItemHistorico]) -> Tuple[List[ItemHistorico], int]:
+    """Separa valores atípicos por error de escala (ej. ÷100 o ×100) para no arruinar métricas."""
+    ps = [float(it.precio_unitario) for it in con_precio if it.precio_unitario and float(it.precio_unitario) > 0]
+    if len(ps) < 2:
+        return con_precio, 0
+
+    if len(ps) == 2:
+        p_min, p_max = min(ps), max(ps)
+        if p_min > 0 and (p_max / p_min) >= 50.0 and p_min < 100.0:
+            limpios = [it for it in con_precio if float(it.precio_unitario or 0) > p_min]
+            return (limpios, 1) if limpios else (con_precio, 0)
+        return con_precio, 0
+
+    mayores = [p for p in ps if p >= 100.0]
+    med = float(median(mayores if mayores else ps))
+    if med <= 0:
+        return con_precio, 0
+
+    limpios = [
+        it for it in con_precio
+        if it.precio_unitario is not None and (med * 0.05) <= float(it.precio_unitario) <= (med * 20.0)
+    ]
+    if not limpios:
+        return con_precio, 0
+    return limpios, len(con_precio) - len(limpios)
 
 
 def calcular_resumen_producto(items: List[ItemHistorico]) -> Optional[ResumenProducto]:
@@ -90,13 +129,19 @@ def calcular_resumen_producto(items: List[ItemHistorico]) -> Optional[ResumenPro
         return (d if d else datetime.min.date(), it.id)
 
     items_ordenados = sorted(items, key=clave_fecha)
-    # Filtrar aquellos con precio unitario válido
+    gasto_total = round(sum(float(it.importe_total or 0.0) for it in items_ordenados), 2)
+
+    # Filtrar aquellos con precio unitario válido y aislar anomalías de escala
     con_precio = [it for it in items_ordenados if it.precio_unitario is not None and it.precio_unitario > 0]
     if not con_precio:
         con_precio = items_ordenados
+        limpios = con_precio
+        cant_anomalias = 0
+    else:
+        limpios, cant_anomalias = _filtrar_outliers_escala(con_precio)
 
-    ultimo = con_precio[-1]
-    anterior = con_precio[-2] if len(con_precio) >= 2 else None
+    ultimo = limpios[-1]
+    anterior = limpios[-2] if len(limpios) >= 2 else None
 
     p_ultimo = ultimo.precio_unitario or 0.0
     p_anterior = anterior.precio_unitario if anterior else None
@@ -105,13 +150,15 @@ def calcular_resumen_producto(items: List[ItemHistorico]) -> Optional[ResumenPro
     if p_anterior and p_anterior > 0:
         var_pct = round(((p_ultimo - p_anterior) / p_anterior) * 100.0, 1)
 
-    # Determinar mejor y peor proveedor por precio unitario
-    mejor_item = min(con_precio, key=lambda x: x.precio_unitario or float("inf"))
-    peor_item = max(con_precio, key=lambda x: x.precio_unitario or 0.0)
+    precios_limpios = [float(x.precio_unitario) for x in limpios if x.precio_unitario and x.precio_unitario > 0]
+    p_prom = round(sum(precios_limpios) / len(precios_limpios), 2) if precios_limpios else 0.0
+    p_med = round(float(median(precios_limpios)), 2) if precios_limpios else 0.0
+
+    # Determinar mejor y peor proveedor por precio unitario (sobre datos limpios)
+    mejor_item = min(limpios, key=lambda x: x.precio_unitario or float("inf"))
+    peor_item = max(limpios, key=lambda x: x.precio_unitario or 0.0)
 
     provs = sorted(list(dict.fromkeys(it.proveedor_nombre for it in items if it.proveedor_nombre)))
-
-    # Tomar el nombre original más descriptivo o más reciente
     nombre_mostrar = ultimo.producto_original or items[0].producto_original
 
     return ResumenProducto(
@@ -129,6 +176,10 @@ def calcular_resumen_producto(items: List[ItemHistorico]) -> Optional[ResumenPro
         peor_proveedor=peor_item.proveedor_nombre,
         total_compras=len(items),
         proveedores=provs,
+        precio_promedio=p_prom,
+        precio_mediana=p_med,
+        gasto_total=gasto_total,
+        cantidad_anomalias=cant_anomalias,
     )
 
 
@@ -144,9 +195,9 @@ def exportar_historico_precios_excel(items_todos: List[ItemHistorico],
     ws_resumen.title = "Resumen y Comparador"
 
     headers_resumen = [
-        "Producto", "Mejor Proveedor", "Mejor Precio Unit.",
+        "Producto", "Mejor Proveedor", "Mejor Precio Unit.", "Precio Promedio",
         "Último Proveedor", "Último Precio Unit.", "Precio Anterior",
-        "Variación %", "Última Compra", "Total Compras", "Proveedores Distintos"
+        "Variación %", "Gasto Total", "Última Compra", "Total Compras", "Proveedores Distintos"
     ]
 
     header_fill = PatternFill(start_color="1B4F72", end_color="1B4F72", fill_type="solid")
@@ -172,15 +223,17 @@ def exportar_historico_precios_excel(items_todos: List[ItemHistorico],
         ws_resumen.cell(row=r_idx, column=2, value=r.mejor_proveedor)
         c_mp = ws_resumen.cell(row=r_idx, column=3, value=r.mejor_precio)
         c_mp.number_format = "$#,##0.00"
-        ws_resumen.cell(row=r_idx, column=4, value=r.ultimo_proveedor)
-        c_up = ws_resumen.cell(row=r_idx, column=5, value=r.ultimo_precio)
+        c_prom = ws_resumen.cell(row=r_idx, column=4, value=r.precio_promedio)
+        c_prom.number_format = "$#,##0.00"
+        ws_resumen.cell(row=r_idx, column=5, value=r.ultimo_proveedor)
+        c_up = ws_resumen.cell(row=r_idx, column=6, value=r.ultimo_precio)
         c_up.number_format = "$#,##0.00"
 
-        c_ant = ws_resumen.cell(row=r_idx, column=6, value=r.precio_anterior if r.precio_anterior else "-")
+        c_ant = ws_resumen.cell(row=r_idx, column=7, value=r.precio_anterior if r.precio_anterior else "-")
         if r.precio_anterior:
             c_ant.number_format = "$#,##0.00"
 
-        c_var = ws_resumen.cell(row=r_idx, column=7, value=f"{r.variacion_pct:+.1f}%")
+        c_var = ws_resumen.cell(row=r_idx, column=8, value=f"{r.variacion_pct:+.1f}%")
         c_var.alignment = Alignment(horizontal="center")
         if r.variacion_pct >= 10.0:
             c_var.fill = fill_rojo
@@ -189,9 +242,11 @@ def exportar_historico_precios_excel(items_todos: List[ItemHistorico],
             c_var.fill = fill_verde
             c_var.font = Font(bold=True, color="196F3D")
 
-        ws_resumen.cell(row=r_idx, column=8, value=r.ultima_fecha).alignment = Alignment(horizontal="center")
-        ws_resumen.cell(row=r_idx, column=9, value=r.total_compras).alignment = Alignment(horizontal="center")
-        ws_resumen.cell(row=r_idx, column=10, value=", ".join(r.proveedores))
+        c_gt = ws_resumen.cell(row=r_idx, column=9, value=r.gasto_total)
+        c_gt.number_format = "$#,##0.00"
+        ws_resumen.cell(row=r_idx, column=10, value=r.ultima_fecha).alignment = Alignment(horizontal="center")
+        ws_resumen.cell(row=r_idx, column=11, value=r.total_compras).alignment = Alignment(horizontal="center")
+        ws_resumen.cell(row=r_idx, column=12, value=", ".join(r.proveedores))
 
         for c_i in range(1, len(headers_resumen) + 1):
             ws_resumen.cell(row=r_idx, column=c_i).border = border_fino
@@ -294,21 +349,7 @@ def extraer_articulos_de_comentario(comentario: Optional[str], monto_total: floa
         for m in coincidencias:
             desc_raw = m.group(1).strip()
             imp_raw = m.group(2).strip()
-
-            # Normalizar separadores decimales/miles
-            if "." in imp_raw and "," in imp_raw:
-                if imp_raw.rfind(".") > imp_raw.rfind(","):
-                    imp_clean = imp_raw.replace(",", "")
-                else:
-                    imp_clean = imp_raw.replace(".", "").replace(",", ".")
-            elif "," in imp_raw:
-                imp_clean = imp_raw.replace(",", ".")
-            else:
-                imp_clean = imp_raw
-            try:
-                importe = float(imp_clean)
-            except ValueError:
-                importe = None
+            importe = parsear_monto_ar(imp_raw)
 
             # Detectar cantidad y unidad prefijada: '10 kg Harina 000'
             m_cant = re.match(

@@ -23,9 +23,9 @@ load_dotenv(dotenv_path=BASE_DIR / ".env")
 EXTENSIONES_VALIDAS = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".bmp"}
 
 # Versión del prompt/esquema: invalida la caché de evaluación cuando cambia.
-VERSION_EXTRACCION = "4"
+VERSION_EXTRACCION = "5"
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 GITHUB_REPO_DEFAULT = "fedehda/fudo-expenses-py-extractor"
 ASSET_ACTUALIZACION = "FudoExtractor-Windows.zip"
 
@@ -64,6 +64,7 @@ class Config:
     duplicado_tol_monto_pct = float(os.getenv("DUPLICADO_TOL_MONTO_PCT", "1.0") or 1.0)
     duplicado_tol_monto_abs = float(os.getenv("DUPLICADO_TOL_MONTO_ABS", "10.0") or 10.0)
     duplicado_ventana_dias = _int_env("DUPLICADO_VENTANA_DIAS", 1)
+    umbral_monto_sospechoso = float(os.getenv("UMBRAL_MONTO_SOSPECHOSO", "500.0") or 500.0)
     pausa_entre_tickets = float(os.getenv("PAUSA_ENTRE_TICKETS", "1.5") or 1.5)
 
     # EasyOCR opcional (carpeta ocr_offline/ instalada con instalar_ocr_offline.bat)

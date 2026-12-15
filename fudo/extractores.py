@@ -101,7 +101,11 @@ def construir_prompt(
         "recibo, ticket_no_fiscal (papel suelto, anotación a mano), otro. Explicá en evidencia_tipo qué lo indica.",
         "- tiene_nombre_emisor = false si no hay nombre ni razón social del vendedor impresa o sellada.",
         "- Fechas en YYYY-MM-DD. Los comprobantes argentinos usan DD/MM/AAAA.",
-        "- Importes: el punto es separador de miles y la coma decimal (1.234,50 = 1234.50).",
+        "- Importes: el punto es separador de miles y la coma decimal (1.234,50 = 1234.50). "
+        "ESCALA EN PESOS ARGENTINOS (ARS): Nunca agregues puntos decimales donde no existen ni dividas por 100. "
+        "En Argentina los importes de facturas y productos de restaurante suelen estar en miles o decenas de miles de pesos "
+        "(ej. '$ 15.000' = 15000.0, '$ 4.500' = 4500.0, '15000' = 15000.0; NUNCA 150.0 ni 15.0). "
+        "Si un comprobante manuscrito omite centavos y escribe '12.500' o '12500', devolvé 12500.0.",
         "- monto_total = importe TOTAL únicamente de ESTA compra/comprobante (con IVA, percepciones y descuentos), EXCLUYENDO saldos anteriores o deudas previas.",
         "- CUENTA CORRIENTE Y SALDOS ANTERIORES: Si el comprobante menciona 'Saldo anterior', 'Saldo ant.', 'Deuda anterior', 'Venía', 'Saldo previo', 'Saldo actual' o 'Nuevo saldo': poné es_cuenta_corriente=true, registrá ese monto en saldo_anterior (y el acumulado final en saldo_actual si figura) y copiá la línea literal en evidencia_saldo_anterior.",
         "- articulos: una entrada por línea con descripción legible, cantidad con texto, cantidad_numerica (ej: 1.5, 10.0), unidad_medida (kg, g, lts, un, pack, cajon), precio_unitario e importe de la línea.",

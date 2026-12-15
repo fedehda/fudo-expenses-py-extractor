@@ -36,12 +36,12 @@ jobs:
       - name: Ejecutar pruebas unitarias
         shell: pwsh
         run: |
-          pytest pruebas/unit -v
+          python -m pytest pruebas/unit -v
 
       - name: Compilar ejecutable Windows con PyInstaller
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean FudoExtractor.spec
+          python -m PyInstaller --noconfirm --clean FudoExtractor.spec
 
       - name: Empaquetar FudoExtractor-Windows.zip limpio
         shell: pwsh

@@ -170,6 +170,12 @@ class Memoria:
                     valor TEXT,
                     actualizado TIMESTAMP
                 )""")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS productos_alias (
+                    producto_normalizado TEXT PRIMARY KEY,
+                    nombre_canonico TEXT NOT NULL,
+                    creado TIMESTAMP
+                )""")
 
             # Backfill idempotente de fecha_iso para registros históricos existentes
             rows_c = c.execute(
@@ -440,7 +446,12 @@ class Memoria:
 
                 if not desc.strip():
                     continue
-                prod_norm = normalizar_producto(desc)
+                prod_norm_raw = normalizar_producto(desc)
+                alias_row = c.execute(
+                    "SELECT nombre_canonico FROM productos_alias WHERE producto_normalizado = ?",
+                    (prod_norm_raw,),
+                ).fetchone()
+                prod_norm = normalizar_producto(alias_row["nombre_canonico"]) if alias_row else prod_norm_raw
                 p_unit_final = inferir_precio_unitario(imp, cant_num, p_unit)
                 imp_trib_val = round(float(imp_trib or 0.0), 2)
 
@@ -530,7 +541,12 @@ class Memoria:
                 return False
 
             orig = producto_original if producto_original is not None else row["producto_original"]
-            prod_norm = normalizar_producto(orig)
+            prod_norm_raw = normalizar_producto(orig)
+            alias_row = c.execute(
+                "SELECT nombre_canonico FROM productos_alias WHERE producto_normalizado = ?",
+                (prod_norm_raw,),
+            ).fetchone()
+            prod_norm = normalizar_producto(alias_row["nombre_canonico"]) if alias_row else prod_norm_raw
             cant_t = cantidad_texto if cantidad_texto is not None else row["cantidad_texto"]
             cant_n = cantidad_numerica if cantidad_numerica is not None else row["cantidad_numerica"]
             unid = unidad_medida if unidad_medida is not None else row["unidad_medida"]
@@ -609,6 +625,8 @@ class Memoria:
 
     def consultar_todos_los_articulos(self, filtro_texto: Optional[str] = None,
                                       filtro_proveedor: Optional[str] = None,
+                                      desde_iso: Optional[str] = None,
+                                      hasta_iso: Optional[str] = None,
                                       limite: int = 5000) -> List[ItemHistorico]:
         query = "SELECT * FROM articulos_historico WHERE 1=1"
         params = []
@@ -619,6 +637,12 @@ class Memoria:
         if filtro_proveedor and filtro_proveedor.strip() and filtro_proveedor != "Todos":
             query += " AND proveedor_nombre = ?"
             params.append(filtro_proveedor.strip())
+        if desde_iso:
+            query += " AND COALESCE(fecha_iso, '') >= ?"
+            params.append(desde_iso)
+        if hasta_iso:
+            query += " AND COALESCE(fecha_iso, '') <= ?"
+            params.append(hasta_iso)
         query += " ORDER BY COALESCE(fecha_iso, fecha) DESC, id DESC LIMIT ?"
         params.append(limite)
 
@@ -646,9 +670,13 @@ class Memoria:
             ]
 
     def consultar_resumen_productos(self, filtro_texto: Optional[str] = None,
-                                    filtro_proveedor: Optional[str] = None) -> List[ResumenProducto]:
+                                    filtro_proveedor: Optional[str] = None,
+                                    desde_iso: Optional[str] = None,
+                                    hasta_iso: Optional[str] = None) -> List[ResumenProducto]:
         items = self.consultar_todos_los_articulos(filtro_texto=filtro_texto,
                                                    filtro_proveedor=filtro_proveedor,
+                                                   desde_iso=desde_iso,
+                                                   hasta_iso=hasta_iso,
                                                    limite=10000)
         grupos: Dict[str, List[ItemHistorico]] = {}
         for it in items:
@@ -1110,3 +1138,120 @@ class Memoria:
             "duplicado_tol_monto_abs": _get_float("duplicado_tol_monto_abs", cfg.duplicado_tol_monto_abs),
             "duplicado_ventana_dias": _get_int("duplicado_ventana_dias", cfg.duplicado_ventana_dias),
         }
+
+    # ------------------------------------------------------------------ unificación de productos y corrección de escala
+    def listar_alias_productos(self) -> Dict[str, str]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT producto_normalizado, nombre_canonico FROM productos_alias ORDER BY producto_normalizado"
+            ).fetchall()
+            return {r["producto_normalizado"]: r["nombre_canonico"] for r in rows}
+
+    def unificar_productos(self, productos_normalizados: List[str], nombre_canonico: str) -> int:
+        """Agrupa múltiples nombres normalizados bajo un único nombre canónico y actualiza artículos históricos."""
+        canon_clean = str(nombre_canonico or "").strip()
+        canon_norm = normalizar_producto(canon_clean)
+        if not canon_norm or not productos_normalizados:
+            return 0
+        ahora = datetime.now().isoformat(timespec="seconds")
+        afectados = 0
+        with self._conn() as c:
+            for p_norm in productos_normalizados:
+                pn = normalizar_producto(p_norm) or str(p_norm).strip().lower()
+                if not pn:
+                    continue
+                if pn != canon_norm:
+                    c.execute("""
+                        INSERT INTO productos_alias (producto_normalizado, nombre_canonico, creado)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(producto_normalizado) DO UPDATE SET
+                            nombre_canonico = excluded.nombre_canonico,
+                            creado = excluded.creado
+                    """, (pn, canon_clean, ahora))
+                cur = c.execute(
+                    "UPDATE articulos_historico SET producto_normalizado = ? WHERE producto_normalizado = ?",
+                    (canon_norm, pn),
+                )
+                afectados += cur.rowcount
+        return afectados
+
+    def eliminar_alias_producto(self, producto_normalizado: str) -> bool:
+        with self._conn() as c:
+            cur = c.execute("DELETE FROM productos_alias WHERE producto_normalizado = ?", (producto_normalizado,))
+            return cur.rowcount > 0
+
+    def obtener_medianas_productos(self) -> Dict[str, float]:
+        """Devuelve la mediana histórica robusta de precio_unitario por producto normalizado."""
+        from statistics import median
+        grupos: Dict[str, List[float]] = {}
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT producto_normalizado, precio_unitario FROM articulos_historico WHERE precio_unitario > 0"
+            ).fetchall()
+        for r in rows:
+            grupos.setdefault(r["producto_normalizado"], []).append(float(r["precio_unitario"]))
+
+        res: Dict[str, float] = {}
+        for k, vals in grupos.items():
+            mayores = [v for v in vals if v >= 100.0]
+            base = mayores if mayores else vals
+            res[k] = round(float(median(base)), 2)
+        return res
+
+    def obtener_mediana_proveedor(
+        self,
+        proveedor_id: Optional[int] = None,
+        proveedor_nombre: Optional[str] = None,
+    ) -> Optional[float]:
+        """Devuelve la mediana histórica de montos totales para un proveedor (ignorando outliers < 100 si hay mayores)."""
+        from statistics import median
+        comps = self.listar_comprobantes(
+            proveedor_id=proveedor_id,
+            proveedor_nombre=proveedor_nombre if proveedor_id is None else None,
+            limite=500,
+        )
+        montos = [float(c.get("monto") or 0.0) for c in comps if float(c.get("monto") or 0.0) > 0]
+        if not montos:
+            return None
+        mayores = [m for m in montos if m >= 200.0]
+        base = mayores if mayores else montos
+        return round(float(median(base)), 2)
+
+    def escalar_articulo_historico(self, articulo_id: int, factor: float) -> bool:
+        """Multiplica precio_unitario, importe_total e impuestos de un artículo histórico por `factor`."""
+        if factor <= 0:
+            return False
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM articulos_historico WHERE id = ?", (int(articulo_id),)).fetchone()
+            if not row:
+                return False
+            pu = round(float(row["precio_unitario"]) * factor, 2) if row["precio_unitario"] is not None else None
+            imp = round(float(row["importe_total"]) * factor, 2) if row["importe_total"] is not None else None
+            trib = round(float(row["impuestos"]) * factor, 2) if ("impuestos" in row.keys() and row["impuestos"] is not None) else 0.0
+            c.execute(
+                "UPDATE articulos_historico SET precio_unitario = ?, importe_total = ?, impuestos = ? WHERE id = ?",
+                (pu, imp, trib, int(articulo_id)),
+            )
+            return True
+
+    def escalar_comprobante(self, h: str, factor: float, escalar_articulos: bool = True) -> bool:
+        """Multiplica el monto de un comprobante (y opcionalmente sus artículos) por `factor`."""
+        if not h or factor <= 0:
+            return False
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM comprobantes WHERE hash = ?", (h,)).fetchone()
+            if not row:
+                return False
+            nuevo_m = round(float(row["monto"] or 0.0) * factor, 2)
+            c.execute("UPDATE comprobantes SET monto = ? WHERE hash = ?", (nuevo_m, h))
+            if escalar_articulos:
+                arts = c.execute("SELECT id, precio_unitario, importe_total, impuestos FROM articulos_historico WHERE comprobante_hash = ?", (h,)).fetchall()
+                for a in arts:
+                    pu = round(float(a["precio_unitario"]) * factor, 2) if a["precio_unitario"] is not None else None
+                    imp = round(float(a["importe_total"]) * factor, 2) if a["importe_total"] is not None else None
+                    trib = round(float(a["impuestos"]) * factor, 2) if a["impuestos"] is not None else 0.0
+                    c.execute(
+                        "UPDATE articulos_historico SET precio_unitario = ?, importe_total = ?, impuestos = ? WHERE id = ?",
+                        (pu, imp, trib, a["id"]),
+                    )
+            return True

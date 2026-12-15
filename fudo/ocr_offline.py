@@ -12,7 +12,7 @@ from PIL import Image, ImageOps
 
 from .config import BASE_DIR, Config
 from .esquema import Articulo, ExtraccionComprobante, Huella, TipoDocumento
-from .validaciones import cuit_valido, solo_digitos
+from .validaciones import cuit_valido, parsear_monto_ar, solo_digitos
 
 # Detección dinámica de motores OCR locales
 _EASYOCR_READER = None
@@ -81,17 +81,7 @@ def ejecutar_ocr_imagen(img: Image.Image) -> str:
 
 
 def _parsear_monto_ar(raw: Optional[str]) -> Optional[float]:
-    if not raw:
-        return None
-    t = raw.strip()
-    if "," in t and "." in t:
-        t = t.replace(".", "").replace(",", ".")
-    elif "," in t:
-        t = t.replace(",", ".")
-    try:
-        return round(float(t), 2)
-    except ValueError:
-        return None
+    return parsear_monto_ar(raw)
 
 
 def extraer_con_ocr_offline(ruta: Path, img: Image.Image) -> ExtraccionComprobante:
@@ -115,15 +105,7 @@ def extraer_con_ocr_offline(ruta: Path, img: Image.Image) -> ExtraccionComproban
         texto
     )
     if m_monto:
-        monto_raw = m_monto.group(1).strip()
-        if ',' in monto_raw and '.' in monto_raw:
-            monto_raw = monto_raw.replace('.', '').replace(',', '.')
-        elif ',' in monto_raw:
-            monto_raw = monto_raw.replace(',', '.')
-        try:
-            monto = float(monto_raw)
-        except ValueError:
-            monto = 0.0
+        monto = _parsear_monto_ar(m_monto.group(1)) or 0.0
 
     # 3. Fecha
     fecha = None

@@ -10,12 +10,12 @@ import os
 import subprocess
 import sys
 import threading
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .actualizador import (
     InfoActualizacion,
@@ -27,6 +27,7 @@ from .actualizador import (
 )
 from .catalogo import CatalogoFudo
 from .config import APP_VERSION, BASE_DIR, Config, clave_valida
+from .dialogo_precios import DialogoAuditarEscala, DialogoUnificarProductos
 from .excel import GestorExcel, aprender_de_excel
 from .extractores import MotorIA
 from .memoria import Memoria
@@ -41,6 +42,7 @@ from .popup_revision import DecisionRevision, mostrar_dialogo_revision
 from .router import RouterTickets, crear_contexto_lote, resumen_correlatividad_lote
 from .tab_historial import DialogoFrancosRapidos, TabHistorialCalendario
 from .tab_reglas import TabReglasExcepciones
+from .validaciones import parsear_monto_ar
 
 
 class FudoExtractorGUI:
@@ -1009,25 +1011,45 @@ class FudoExtractorGUI:
         lbl_b.grid(row=0, column=0, padx=4, sticky="w")
         self.var_buscar_prod = tk.StringVar()
         self.var_buscar_prod.trace_add("write", lambda *_: self._filtrar_precios())
-        ent_b = ttk.Entry(top_frame, textvariable=self.var_buscar_prod, width=28)
+        ent_b = ttk.Entry(top_frame, textvariable=self.var_buscar_prod, width=22)
         ent_b.grid(row=0, column=1, padx=4, sticky="w")
 
         lbl_pv = ttk.Label(top_frame, text="Proveedor:")
-        lbl_pv.grid(row=0, column=2, padx=8, sticky="w")
-        self.combo_prov_filtro = ttk.Combobox(top_frame, values=["Todos"], state="readonly", width=22)
+        lbl_pv.grid(row=0, column=2, padx=6, sticky="w")
+        self.combo_prov_filtro = ttk.Combobox(top_frame, values=["Todos"], state="readonly", width=18)
         self.combo_prov_filtro.set("Todos")
         self.combo_prov_filtro.bind("<<ComboboxSelected>>", lambda _: self._filtrar_precios())
         self.combo_prov_filtro.grid(row=0, column=3, padx=4, sticky="w")
 
+        lbl_per = ttk.Label(top_frame, text="Período:")
+        lbl_per.grid(row=0, column=4, padx=6, sticky="w")
+        self.combo_periodo_precios = ttk.Combobox(
+            top_frame,
+            values=["Todo el historial", "Últimos 7 días", "Últimos 30 días", "Últimos 90 días", "Este mes"],
+            state="readonly",
+            width=16,
+        )
+        self.combo_periodo_precios.set("Todo el historial")
+        self.combo_periodo_precios.bind("<<ComboboxSelected>>", lambda _: self._filtrar_precios())
+        self.combo_periodo_precios.grid(row=0, column=5, padx=4, sticky="w")
+
         btn_refrescar = ttk.Button(top_frame, text="🔄 Refrescar", style="Action.TButton",
                                     command=self._cargar_datos_precios)
-        btn_refrescar.grid(row=0, column=4, padx=6)
+        btn_refrescar.grid(row=0, column=6, padx=4)
 
-        btn_exp_excel = ttk.Button(top_frame, text="📥 Exportar Excel", style="Action.TButton",
+        btn_exp_excel = ttk.Button(top_frame, text="📥 Exportar", style="Action.TButton",
                                    command=self._exportar_precios_excel)
-        btn_exp_excel.grid(row=0, column=5, padx=6)
+        btn_exp_excel.grid(row=0, column=7, padx=4)
 
-        top_frame.columnconfigure(6, weight=1)
+        btn_aud_escala = ttk.Button(top_frame, text="🔧 Auditar ×100", style="Action.TButton",
+                                    command=self._abrir_auditoria_escala)
+        btn_aud_escala.grid(row=1, column=1, padx=4, pady=(6, 0), sticky="w")
+
+        btn_unif_prod = ttk.Button(top_frame, text="🔗 Unificar Productos", style="Action.TButton",
+                                   command=self._abrir_unificar_productos)
+        btn_unif_prod.grid(row=1, column=3, padx=4, pady=(6, 0), sticky="w")
+
+        top_frame.columnconfigure(8, weight=1)
 
         # Split visual: Tabla Arriba, Detalle Abajo
         paned = ttk.PanedWindow(frame, orient="vertical")
@@ -1037,27 +1059,33 @@ class FudoExtractorGUI:
         frame_resumen = ttk.Frame(paned)
         paned.add(frame_resumen, weight=3)
 
-        cols = ("producto", "mejor_prov", "mejor_precio", "ultimo_prov", "ultimo_precio",
-                "variacion", "ultima_fecha", "compras")
+        cols = ("producto", "mejor_prov", "mejor_precio", "promedio", "ultimo_prov", "ultimo_precio",
+                "variacion", "gasto_total", "ultima_fecha", "compras", "anomalias")
         self.tree_resumen = ttk.Treeview(frame_resumen, columns=cols, show="headings", selectmode="browse")
 
         self.tree_resumen.heading("producto", text="Producto")
         self.tree_resumen.heading("mejor_prov", text="Mejor Proveedor")
         self.tree_resumen.heading("mejor_precio", text="Mejor Precio")
+        self.tree_resumen.heading("promedio", text="Promedio")
         self.tree_resumen.heading("ultimo_prov", text="Último Proveedor")
         self.tree_resumen.heading("ultimo_precio", text="Último Precio")
         self.tree_resumen.heading("variacion", text="Variación %")
+        self.tree_resumen.heading("gasto_total", text="Gasto Total")
         self.tree_resumen.heading("ultima_fecha", text="Última Compra")
         self.tree_resumen.heading("compras", text="Compras")
+        self.tree_resumen.heading("anomalias", text="Escala")
 
-        self.tree_resumen.column("producto", width=220, anchor="w")
-        self.tree_resumen.column("mejor_prov", width=160, anchor="w")
-        self.tree_resumen.column("mejor_precio", width=100, anchor="e")
-        self.tree_resumen.column("ultimo_prov", width=160, anchor="w")
-        self.tree_resumen.column("ultimo_precio", width=100, anchor="e")
-        self.tree_resumen.column("variacion", width=95, anchor="center")
-        self.tree_resumen.column("ultima_fecha", width=95, anchor="center")
-        self.tree_resumen.column("compras", width=65, anchor="center")
+        self.tree_resumen.column("producto", width=185, anchor="w")
+        self.tree_resumen.column("mejor_prov", width=130, anchor="w")
+        self.tree_resumen.column("mejor_precio", width=90, anchor="e")
+        self.tree_resumen.column("promedio", width=90, anchor="e")
+        self.tree_resumen.column("ultimo_prov", width=130, anchor="w")
+        self.tree_resumen.column("ultimo_precio", width=90, anchor="e")
+        self.tree_resumen.column("variacion", width=78, anchor="center")
+        self.tree_resumen.column("gasto_total", width=95, anchor="e")
+        self.tree_resumen.column("ultima_fecha", width=88, anchor="center")
+        self.tree_resumen.column("compras", width=60, anchor="center")
+        self.tree_resumen.column("anomalias", width=65, anchor="center")
 
         scroll_res_y = ttk.Scrollbar(frame_resumen, orient="vertical", command=self.tree_resumen.yview)
         self.tree_resumen.configure(yscrollcommand=scroll_res_y.set)
@@ -1067,9 +1095,10 @@ class FudoExtractorGUI:
 
         self.tree_resumen.bind("<<TreeviewSelect>>", self._on_producto_seleccionado)
 
-        # Tags de color para variaciones
+        # Tags de color para variaciones y anomalías
         self.tree_resumen.tag_configure("subio", foreground="#C0392B", background="#FDEDEC")
         self.tree_resumen.tag_configure("bajo", foreground="#27AE60", background="#EAFAF1")
+        self.tree_resumen.tag_configure("anomalia", foreground="#7D6608", background="#FCF3CF")
         self.tree_resumen.tag_configure("igual", foreground="#2C3E50")
 
         # 2. Panel Inferior de Detalle Cronológico
@@ -1115,9 +1144,55 @@ class FudoExtractorGUI:
                                   command=self._editar_articulo_seleccionado_dialog)
         btn_edit_art.pack(side="left", padx=4)
 
+        ttk.Button(f_btn_det, text="×100", width=6, style="Action.TButton",
+                   command=lambda: self._escalar_articulo_seleccionado(100.0)).pack(side="left", padx=2)
+        ttk.Button(f_btn_det, text="×1000", width=7, style="Action.TButton",
+                   command=lambda: self._escalar_articulo_seleccionado(1000.0)).pack(side="left", padx=2)
+
         btn_del_art = ttk.Button(f_btn_det, text="🗑 Eliminar Compra...", style="Action.TButton",
                                  command=self._eliminar_articulo_seleccionado)
         btn_del_art.pack(side="left", padx=4)
+
+    def _rango_periodo_precios(self) -> Tuple[Optional[str], Optional[str]]:
+        sel = self.combo_periodo_precios.get() if hasattr(self, "combo_periodo_precios") else "Todo el historial"
+        hoy = date.today()
+        if sel == "Últimos 7 días":
+            return (hoy - timedelta(days=7)).isoformat(), hoy.isoformat()
+        if sel == "Últimos 30 días":
+            return (hoy - timedelta(days=30)).isoformat(), hoy.isoformat()
+        if sel == "Últimos 90 días":
+            return (hoy - timedelta(days=90)).isoformat(), hoy.isoformat()
+        if sel == "Este mes":
+            return hoy.replace(day=1).isoformat(), hoy.isoformat()
+        return None, None
+
+    def _abrir_auditoria_escala(self):
+        dlg = DialogoAuditarEscala(self.root, self.memoria, on_actualizado=self._cargar_datos_precios)
+        self.root.wait_window(dlg)
+
+    def _abrir_unificar_productos(self):
+        sel = self.tree_resumen.selection()
+        pre = sel[0] if sel else None
+        dlg = DialogoUnificarProductos(
+            self.root,
+            self.memoria,
+            producto_preseleccionado=pre,
+            on_actualizado=self._cargar_datos_precios,
+        )
+        self.root.wait_window(dlg)
+
+    def _escalar_articulo_seleccionado(self, factor: float):
+        sel = self.tree_detalle.selection()
+        if not sel:
+            messagebox.showinfo("Aviso", "Seleccioná una compra en la tabla de detalle inferior.")
+            return
+        art_id = int(self.tree_detalle.item(sel[0], "values")[0])
+        if self.memoria.escalar_articulo_historico(art_id, factor):
+            prod_sel = self.tree_resumen.selection()
+            self._filtrar_precios()
+            if prod_sel and prod_sel[0] in self.tree_resumen.get_children():
+                self.tree_resumen.selection_set(prod_sel[0])
+                self._on_producto_seleccionado(None)
 
     def _cargar_datos_precios(self):
         # Actualizar lista de proveedores en combo
@@ -1129,23 +1204,38 @@ class FudoExtractorGUI:
     def _filtrar_precios(self):
         txt_buscar = self.var_buscar_prod.get().strip()
         prov_sel = self.combo_prov_filtro.get()
+        desde_iso, hasta_iso = self._rango_periodo_precios()
 
         for item in self.tree_resumen.get_children():
             self.tree_resumen.delete(item)
 
-        resumenes = self.memoria.consultar_resumen_productos(filtro_texto=txt_buscar,
-                                                             filtro_proveedor=prov_sel)
+        resumenes = self.memoria.consultar_resumen_productos(
+            filtro_texto=txt_buscar,
+            filtro_proveedor=prov_sel,
+            desde_iso=desde_iso,
+            hasta_iso=hasta_iso,
+        )
 
+        gasto_acumulado = 0.0
+        total_anomalias = 0
         for r in resumenes:
+            gasto_acumulado += r.gasto_total
+            total_anomalias += r.cantidad_anomalias
+
             tag = "igual"
-            if r.variacion_pct >= 10.0:
+            if r.cantidad_anomalias > 0:
+                tag = "anomalia"
+            elif r.variacion_pct >= 10.0:
                 tag = "subio"
             elif r.variacion_pct <= -5.0:
                 tag = "bajo"
 
             var_txt = f"{r.variacion_pct:+.1f}%" if r.precio_anterior else "-"
             mp_txt = f"${r.mejor_precio:,.2f}" if r.mejor_precio else "-"
+            prom_txt = f"${r.precio_promedio:,.2f}" if r.precio_promedio else "-"
             up_txt = f"${r.ultimo_precio:,.2f}" if r.ultimo_precio else "-"
+            gt_txt = f"${r.gasto_total:,.2f}" if r.gasto_total else "-"
+            anom_txt = f"⚠ {r.cantidad_anomalias}" if r.cantidad_anomalias > 0 else "OK"
 
             self.tree_resumen.insert(
                 "", "end",
@@ -1154,11 +1244,14 @@ class FudoExtractorGUI:
                     r.nombre_mostrar,
                     r.mejor_proveedor,
                     mp_txt,
+                    prom_txt,
                     r.ultimo_proveedor,
                     up_txt,
                     var_txt,
+                    gt_txt,
                     r.ultima_fecha,
-                    r.total_compras
+                    r.total_compras,
+                    anom_txt,
                 ),
                 tags=(tag,)
             )
@@ -1167,7 +1260,10 @@ class FudoExtractorGUI:
         for it in self.tree_detalle.get_children():
             self.tree_detalle.delete(it)
 
-        self.lbl_status.config(text=f"Catálogo de Precios: {len(resumenes)} productos indexados.")
+        aviso_anom = f" | ⚠ {total_anomalias} precios atípicos (÷100)" if total_anomalias else ""
+        self.lbl_status.config(
+            text=f"Catálogo de Precios: {len(resumenes)} productos | Gasto período: ${gasto_acumulado:,.2f}{aviso_anom}"
+        )
 
     def _on_producto_seleccionado(self, event):
         sel = self.tree_resumen.selection()
@@ -1277,37 +1373,10 @@ class FudoExtractorGUI:
             n_fec = ent_fec.get().strip() or None
             n_unid = ent_unid.get().strip() or None
 
-            c_num = None
-            raw_c = ent_cant.get().strip().replace(",", ".")
-            if raw_c:
-                try:
-                    c_num = float(raw_c)
-                except ValueError:
-                    c_num = None
-
-            imp_num = None
-            raw_imp = ent_imp.get().strip().replace(",", ".")
-            if raw_imp:
-                try:
-                    imp_num = float(raw_imp)
-                except ValueError:
-                    imp_num = None
-
-            pu_num = None
-            raw_pu = ent_pu.get().strip().replace(",", ".")
-            if raw_pu:
-                try:
-                    pu_num = float(raw_pu)
-                except ValueError:
-                    pu_num = None
-
-            tot_num = None
-            raw_tot = ent_tot.get().strip().replace(",", ".")
-            if raw_tot:
-                try:
-                    tot_num = float(raw_tot)
-                except ValueError:
-                    tot_num = None
+            c_num = parsear_monto_ar(ent_cant.get().strip())
+            imp_num = parsear_monto_ar(ent_imp.get().strip())
+            pu_num = parsear_monto_ar(ent_pu.get().strip())
+            tot_num = parsear_monto_ar(ent_tot.get().strip())
 
             ok = self.memoria.actualizar_articulo_historico(
                 art_id,

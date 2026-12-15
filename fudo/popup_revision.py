@@ -16,7 +16,7 @@ from .huella import senales_de
 from .imagen import abrir_imagen
 from .memoria import Memoria
 from .router import ResultadoProcesamiento
-from .validaciones import cuit_valido, formatear_cuit, solo_digitos
+from .validaciones import cuit_valido, formatear_cuit, parsear_monto_ar, solo_digitos
 
 
 @dataclass
@@ -27,22 +27,7 @@ class DecisionRevision:
 
 
 def _parsear_importe_ui(texto: str) -> Optional[float]:
-    t = (texto or "").replace("$", "").strip()
-    if not t:
-        return None
-    if "." in t and "," in t:
-        if t.rfind(".") > t.rfind(","):
-            t = t.replace(",", "")
-        else:
-            t = t.replace(".", "").replace(",", ".")
-    elif "," in t:
-        t = t.replace(",", ".")
-    elif t.count(".") > 1:
-        t = t.replace(".", "")
-    try:
-        return round(float(t), 2)
-    except ValueError:
-        return None
+    return parsear_monto_ar(texto)
 
 
 def _resumen_senales_preview(res: ResultadoProcesamiento) -> str:
@@ -411,10 +396,46 @@ class DialogoRevisionComprobante(tk.Toplevel):
 
         # C) Datos contables del comprobante
         ttk.Label(form, text="Monto ($):", font=("Segoe UI", 9, "bold")).grid(row=row_idx, column=0, sticky="w", pady=4)
+        f_monto = ttk.Frame(form)
+        f_monto.grid(row=row_idx, column=1, sticky="w", padx=6, pady=4)
         self.var_monto = tk.StringVar(value=f"{monto_inicial:.2f}" if monto_inicial else "0.00")
         self.var_monto.trace_add("write", lambda *_: self._actualizar_resumen_articulos())
-        ttk.Entry(form, textvariable=self.var_monto, width=20).grid(row=row_idx, column=1, sticky="w", padx=6, pady=4)
+        ttk.Entry(f_monto, textvariable=self.var_monto, width=18).pack(side="left")
+        ttk.Button(f_monto, text="×100", width=5, command=lambda: self._multiplicar_monto_ui(100)).pack(side="left", padx=(6, 2))
+        ttk.Button(f_monto, text="×1000", width=6, command=lambda: self._multiplicar_monto_ui(1000)).pack(side="left", padx=2)
         row_idx += 1
+
+        sugs_esc = getattr(self.res, "sugerencias_escala", None) or []
+        if sugs_esc:
+            card_esc = tk.LabelFrame(
+                form,
+                text=" ⚠ Posible error de escala (ceros faltantes) ",
+                bg="#FEF9E7",
+                fg="#7D6608",
+                font=("Segoe UI", 8, "bold"),
+                padx=6,
+                pady=4,
+            )
+            card_esc.grid(row=row_idx, column=1, sticky="ew", padx=6, pady=(0, 6))
+            row_idx += 1
+            for sug in sugs_esc[:3]:
+                if sug.objetivo == "monto_total":
+                    ttk.Button(
+                        card_esc,
+                        text=f"Aplicar ×{sug.factor} al Monto (${sug.valor_actual:,.2f} -> ${sug.valor_sugerido:,.2f})",
+                        style="Action.TButton",
+                        command=lambda v=sug.valor_sugerido: self.var_monto.set(f"{v:.2f}"),
+                    ).pack(anchor="w", fill="x", pady=1)
+                else:
+                    tk.Label(
+                        card_esc,
+                        text=f"• {sug.razon} -> sugerido ${sug.valor_sugerido:,.2f}",
+                        bg="#FEF9E7",
+                        fg="#7D6608",
+                        font=("Segoe UI", 8),
+                        wraplength=430,
+                        justify="left",
+                    ).pack(anchor="w")
 
         ttk.Label(form, text="Fecha (DD-MM-AAAA):").grid(row=row_idx, column=0, sticky="w", pady=4)
         self.var_fecha = tk.StringVar(value=str(fila.get("fecha", "")))
@@ -632,6 +653,11 @@ class DialogoRevisionComprobante(tk.Toplevel):
             self.var_medio_pago.set(mem_prov["medio_pago_habitual"])
         if not self.var_cuit.get().strip() and mem_prov.get("cuit"):
             self.var_cuit.set(formatear_cuit(mem_prov["cuit"]) or "")
+
+    def _multiplicar_monto_ui(self, factor: int):
+        val = _parsear_importe_ui(self.var_monto.get())
+        if val is not None and val > 0:
+            self.var_monto.set(f"{round(val * factor, 2):.2f}")
 
     def _on_cambio_modo_monto(self):
         modo = self.var_modo_monto.get()

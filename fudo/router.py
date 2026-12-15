@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from .catalogo import CatalogoFudo
 from .config import Config
 from .duplicados import InfoDuplicado, verificar_duplicado_en_lote_exacto, verificar_duplicado_probable
+from .escala_precios import SugerenciaEscala, reconciliar_escala_comprobante
 from .esquema import ExtraccionComprobante, TipoDocumento
 from .extractores import IANoDisponible, MotorIA, construir_prompt
 from .fechas import (
@@ -208,6 +209,7 @@ class ResultadoProcesamiento:
     reglas_aplicadas: List[str] = field(default_factory=list)
     duplicado_probable: Optional[InfoDuplicado] = None
     proveedores_excluidos: List[str] = field(default_factory=list)
+    sugerencias_escala: List[SugerenciaEscala] = field(default_factory=list)
 
 
 class RouterTickets:
@@ -395,8 +397,26 @@ class RouterTickets:
         info_saldo = analizar_saldo_anterior(extraccion, tiene_qr=bool(datos_qr))
         extraccion.articulos = info_saldo.articulos_limpios
 
-        # Cuadratura tributaria y prorrateo de IVA / internos / percepciones dentro de cada artículo
+        notas_auto: List[str] = []
+        reglas_aplicadas: List[str] = []
+
+        # 3.4 Cuadratura de escala interna (x100 / x1000) ANTES de prorrateo tributario
         monto_float = round(float(info_saldo.monto_compra_sugerido or 0.0), 2)
+        res_escala_int = reconciliar_escala_comprobante(
+            monto_total=monto_float,
+            articulos=extraccion.articulos,
+            tiene_qr=bool(datos_qr),
+            umbral_monto_bajo=0.0,  # Pasada A: solo matemática interna
+        )
+        # Limpiar sugerencias de umbral bajo en pasada A (las heurísticas históricas van en pasada B)
+        if res_escala_int.fue_autocorregido:
+            monto_float = res_escala_int.monto_final
+            extraccion.articulos = res_escala_int.articulos_finales
+            if not datos_qr:
+                extraccion.monto_total = monto_float
+            notas_auto.extend(res_escala_int.notas_log)
+
+        # Cuadratura tributaria y prorrateo de IVA / internos / percepciones dentro de cada artículo
         info_imp = evaluar_y_prorratear_impuestos(
             extraccion.articulos,
             monto_float,
@@ -404,9 +424,6 @@ class RouterTickets:
         )
         if info_imp.articulos_con_impuestos:
             extraccion.articulos = info_imp.articulos_con_impuestos
-
-        notas_auto: List[str] = []
-        reglas_aplicadas: List[str] = []
 
         # 3.5 Reglas de Negocio — Fase A (asignación o exclusión de proveedor)
         ctx_regla_a = contexto_desde_extraccion(
@@ -682,13 +699,34 @@ class RouterTickets:
         if res_reg_b.motivos_revisar:
             alertas.extend(res_reg_b.motivos_revisar)
 
-        # C) Monto, saldos anteriores y coherencia tributaria de ítems
+        # C) Monto, saldos anteriores, anomalías de escala históricas y coherencia tributaria
         if info_saldo.alertas:
             alertas.extend(info_saldo.alertas)
         if monto_float <= 0:
             alertas.append("Monto total es cero o ilegible")
         elif info_imp.alerta:
             alertas.append(info_imp.alerta)
+
+        medianas_prods = self.memoria.obtener_medianas_productos()
+        mediana_prov = (
+            self.memoria.obtener_mediana_proveedor(
+                proveedor_id=proveedor_id_asoc,
+                proveedor_nombre=proveedor_final,
+            )
+            if proveedor_final and proveedor_final != self.cfg.proveedor_desconocido
+            else None
+        )
+        res_escala_hist = reconciliar_escala_comprobante(
+            monto_total=monto_float,
+            articulos=extraccion.articulos,
+            tiene_qr=bool(datos_qr),
+            medianas_productos=medianas_prods,
+            mediana_proveedor=mediana_prov,
+            umbral_monto_bajo=self.cfg.umbral_monto_sospechoso,
+        )
+        if res_escala_hist.alertas:
+            alertas.extend(res_escala_hist.alertas)
+        sugerencias_escala = res_escala_hist.sugerencias
 
         # D) Tipo de comprobante
         tipo_comp = res_reg_b.tipo_comprobante or extraccion.tipo_comprobante or "Factura B"
@@ -832,6 +870,7 @@ class RouterTickets:
             reglas_aplicadas=reglas_aplicadas,
             duplicado_probable=duplicado_probable,
             proveedores_excluidos=res_reg_id.proveedores_excluidos,
+            sugerencias_escala=sugerencias_escala,
         )
 
         # Si el pop-up interactivo está esperando revisar este ticket, diferir escritura en BD hasta que el usuario decida
