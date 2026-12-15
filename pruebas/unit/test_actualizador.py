@@ -6,6 +6,8 @@ import zipfile
 import pytest
 
 from fudo.actualizador import (
+    _crear_ssl_context,
+    _es_error_ssl_cert,
     es_version_mas_nueva,
     extraer_y_validar_paquete,
     generar_script_actualizacion_windows,
@@ -98,3 +100,13 @@ def test_script_actualizacion_windows_protege_datos_locales():
     for protegido in (".env", "memoria.db", "Plantilla-Gastos.xlsx", "input_tickets", "output_fudo", "procesados"):
         assert protegido in bat
     assert 'FudoExtractor.exe" --gui' in bat
+
+
+def test_ssl_context_usa_certifi_y_detecta_error_cert():
+    import ssl
+    import urllib.error
+
+    ctx = _crear_ssl_context()
+    assert isinstance(ctx, ssl.SSLContext)
+    assert _es_error_ssl_cert(urllib.error.URLError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")) is True
+    assert _es_error_ssl_cert(urllib.error.URLError("timed out")) is False

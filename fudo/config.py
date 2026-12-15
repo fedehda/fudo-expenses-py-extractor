@@ -25,7 +25,7 @@ EXTENSIONES_VALIDAS = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".bmp"}
 # Versión del prompt/esquema: invalida la caché de evaluación cuando cambia.
 VERSION_EXTRACCION = "5"
 
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.3"
 GITHUB_REPO_DEFAULT = "fedehda/fudo-expenses-py-extractor"
 ASSET_ACTUALIZACION = "FudoExtractor-Windows.zip"
 

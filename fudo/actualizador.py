@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,11 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import urllib.error
 import urllib.request
 import zipfile
+
+try:
+    import certifi
+except ImportError:  # pragma: no cover
+    certifi = None
 
 from .config import APP_VERSION, ASSET_ACTUALIZACION, Config
 
@@ -91,6 +97,64 @@ def parsear_release_github(
     )
 
 
+def _crear_ssl_context() -> ssl.SSLContext:
+    """Construye SSLContext con certifi + certificados raíz de Windows (evita CERTIFICATE_VERIFY_FAILED en PyInstaller)."""
+    cafile = None
+    if certifi is not None:
+        try:
+            cand = Path(certifi.where())
+            if cand.is_file():
+                cafile = str(cand)
+        except Exception:
+            cafile = None
+
+    ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+    if sys.platform == "win32" and hasattr(ssl, "enum_certificates"):
+        try:
+            ctx.load_default_certs(purpose=ssl.Purpose.SERVER_AUTH)
+        except Exception:
+            pass
+    return ctx
+
+
+def _es_error_ssl_cert(exc: Exception) -> bool:
+    txt = str(exc).upper()
+    return "CERTIFICATE_VERIFY_FAILED" in txt or isinstance(getattr(exc, "reason", None), ssl.SSLError)
+
+
+def _http_get_json_curl_windows(url: str, headers: Dict[str, str], timeout: int) -> Tuple[int, str]:
+    """Contingencia TLS nativa de Windows (Schannel) vía curl.exe si OpenSSL de Python falla."""
+    cmd = [
+        "curl.exe", "-sSL", "--ssl-no-revoke",
+        "--max-time", str(max(5, int(timeout))),
+        "-w", "\n__HTTP_CODE__:%{http_code}",
+    ]
+    for k, v in headers.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    cmd.append(url)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=flags)
+    if proc.returncode != 0 and "__HTTP_CODE__:" not in (proc.stdout or ""):
+        raise RuntimeError((proc.stderr or proc.stdout or f"curl error {proc.returncode}").strip())
+    body, _, code_str = proc.stdout.rpartition("\n__HTTP_CODE__:")
+    return int(code_str.strip() or "0"), body
+
+
+def _descargar_curl_windows(url: str, destino_zip: Path, headers: Dict[str, str], timeout: int) -> None:
+    cmd = [
+        "curl.exe", "-fSL", "--ssl-no-revoke",
+        "--max-time", str(max(15, int(timeout))),
+        "-o", str(destino_zip),
+    ]
+    for k, v in headers.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    cmd.append(url)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=flags)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or f"Error al descargar con curl ({proc.returncode})").strip())
+
+
 def consultar_ultima_version(
     repo: Optional[str] = None,
     version_actual: str = APP_VERSION,
@@ -111,10 +175,21 @@ def consultar_ultima_version(
 
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            payload = json.loads(raw)
-            return parsear_release_github(payload, version_actual=version_actual)
+        ctx = _crear_ssl_context()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                payload = json.loads(raw)
+                return parsear_release_github(payload, version_actual=version_actual)
+        except urllib.error.URLError as e_url:
+            if sys.platform == "win32" and _es_error_ssl_cert(e_url):
+                code, raw = _http_get_json_curl_windows(url, headers, timeout)
+                if code == 404:
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                if code >= 400:
+                    raise urllib.error.HTTPError(url, code, f"HTTP {code}", {}, None)
+                return parsear_release_github(json.loads(raw), version_actual=version_actual)
+            raise
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return InfoActualizacion(
@@ -152,18 +227,28 @@ def descargar_actualizacion(
     destino_zip = Path(destino_zip)
     destino_zip.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        total = int(resp.headers.get("Content-Length") or 0)
-        descargados = 0
-        with open(destino_zip, "wb") as f:
-            while True:
-                bloque = resp.read(65536)
-                if not bloque:
-                    break
-                f.write(bloque)
-                descargados += len(bloque)
-                if on_progreso:
-                    on_progreso(descargados, total)
+    ctx = _crear_ssl_context()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            descargados = 0
+            with open(destino_zip, "wb") as f:
+                while True:
+                    bloque = resp.read(65536)
+                    if not bloque:
+                        break
+                    f.write(bloque)
+                    descargados += len(bloque)
+                    if on_progreso:
+                        on_progreso(descargados, total)
+    except urllib.error.URLError as e_url:
+        if sys.platform == "win32" and _es_error_ssl_cert(e_url):
+            _descargar_curl_windows(url, destino_zip, headers, timeout)
+            if on_progreso and destino_zip.exists():
+                tam = destino_zip.stat().st_size
+                on_progreso(tam, tam)
+        else:
+            raise
     return destino_zip
 
 
