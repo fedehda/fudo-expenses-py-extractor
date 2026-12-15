@@ -96,6 +96,11 @@ def main():
         help="Iniciar la interfaz gráfica de usuario (GUI) de control y precios"
     )
     parser.add_argument(
+        "--cli",
+        action="store_true",
+        help="Forzar procesamiento por línea de comandos sin abrir la interfaz gráfica"
+    )
+    parser.add_argument(
         "--precios",
         nargs="?",
         const="output_fudo/Historico_Precios.xlsx",
@@ -147,10 +152,33 @@ def main():
             print(f"[*] git pull: {msg}" if ok else f"[!] git pull: {msg}")
         return
 
+    # Si se abre FudoExtractor.exe con doble clic (sin argumentos), iniciar la GUI por defecto
+    if getattr(sys, "frozen", False) and len(sys.argv) == 1 and not args.cli:
+        args.gui = True
+
     # Modo 0: Interfaz Gráfica (GUI)
     if args.gui:
-        from fudo.gui import iniciar_app
-        iniciar_app()
+        try:
+            from fudo.gui import iniciar_app
+            iniciar_app()
+        except Exception as exc:
+            import traceback
+            err_txt = traceback.format_exc()
+            try:
+                (BASE_DIR / "ultimo_error_gui.log").write_text(err_txt, encoding="utf-8")
+            except Exception:
+                pass
+            print(f"[!] Error al iniciar la interfaz gráfica:\n{err_txt}")
+            try:
+                import tkinter as tk
+                from tkinter import messagebox
+                r = tk.Tk()
+                r.withdraw()
+                messagebox.showerror("Error al iniciar FudoExtractor", f"Ocurrió un error al abrir la app:\n\n{exc}\n\nDetalle guardado en ultimo_error_gui.log")
+                r.destroy()
+            except Exception:
+                pass
+            sys.exit(1)
         return
 
     # Modo 0.1: Exportación analítica de precios
