@@ -17,8 +17,16 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from typing import Any, Dict, List, Optional
 
+from .actualizador import (
+    InfoActualizacion,
+    actualizar_desde_git,
+    consultar_ultima_version,
+    descargar_actualizacion,
+    es_ejecutable_compilado,
+    lanzar_actualizacion_windows,
+)
 from .catalogo import CatalogoFudo
-from .config import BASE_DIR, Config, clave_valida
+from .config import APP_VERSION, BASE_DIR, Config, clave_valida
 from .excel import GestorExcel, aprender_de_excel
 from .extractores import MotorIA
 from .memoria import Memoria
@@ -38,7 +46,7 @@ from .tab_reglas import TabReglasExcepciones
 class FudoExtractorGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("FudoExtractor v2 — Centro de Control Contable & Precios")
+        self.root.title(f"FudoExtractor v{APP_VERSION} — Centro de Control Contable & Precios")
         self.root.geometry("1120x740")
         self.root.minsize(960, 600)
 
@@ -53,10 +61,13 @@ class FudoExtractorGUI:
         self.procesando = False
         self.hilo_proceso = None
         self.ultimo_excel_generado = None
+        self._info_actualizacion: Optional[InfoActualizacion] = None
 
         self._configurar_estilos()
         self._construir_ui()
         self._cargar_datos_precios()
+        if Config.verificar_actualizaciones_inicio:
+            self.root.after(900, self._iniciar_check_actualizacion_silencioso)
 
     def _configurar_estilos(self):
         self.style = ttk.Style()
@@ -99,14 +110,30 @@ class FudoExtractorGUI:
         header_frame = tk.Frame(self.root, bg=self.color_primario, height=52)
         header_frame.pack(fill="x", side="top")
 
-        lbl_logo = tk.Label(header_frame, text="🧾 FudoExtractor v2", font=("Segoe UI", 14, "bold"),
+        lbl_logo = tk.Label(header_frame, text=f"🧾 FudoExtractor v{APP_VERSION}", font=("Segoe UI", 14, "bold"),
                             fg="#FFFFFF", bg=self.color_primario)
         lbl_logo.pack(side="left", padx=16, pady=10)
+
+        self.btn_actualizar = tk.Button(
+            header_frame,
+            text="🔄 Buscar actualizaciones",
+            font=("Segoe UI", 8, "bold"),
+            fg="#FFFFFF",
+            bg="#2874A6",
+            activebackground="#1F618D",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=4,
+            command=self._abrir_dialogo_actualizacion,
+        )
+        self.btn_actualizar.pack(side="right", padx=(6, 14), pady=10)
 
         ia_status = f"IA: {self.motor_ia.cfg.gemini_model}" if self.motor_ia.disponible else "IA: Sin Clave"
         lbl_ia = tk.Label(header_frame, text=ia_status, font=("Segoe UI", 9),
                           fg="#D4E6F1", bg=self.color_primario)
-        lbl_ia.pack(side="right", padx=16, pady=12)
+        lbl_ia.pack(side="right", padx=8, pady=12)
 
         # 2. Notebook de pestañas principales
         self.notebook = ttk.Notebook(self.root)
@@ -1560,6 +1587,187 @@ class FudoExtractorGUI:
                             "Se ejecutará el evaluador en una ventana de consola para que observes el progreso ticket por ticket.")
         cmd = f'"{sys.executable}" procesador.py --evaluar'
         subprocess.Popen(cmd, cwd=str(self.base_dir), shell=True)
+
+    # =========================================================================
+    # AUTO-ACTUALIZACIÓN DESDE GITHUB RELEASES
+    # =========================================================================
+    def _iniciar_check_actualizacion_silencioso(self):
+        def _run():
+            info = consultar_ultima_version()
+            self._info_actualizacion = info
+            if info.hay_nueva:
+                self.root.after(0, self._mostrar_aviso_nueva_version, info)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _mostrar_aviso_nueva_version(self, info: InfoActualizacion):
+        if hasattr(self, "btn_actualizar"):
+            self.btn_actualizar.config(
+                text=f"⬇ Nueva versión v{info.version_remota}",
+                bg="#27AE60",
+                activebackground="#1E8449",
+            )
+
+    def _abrir_dialogo_actualizacion(self):
+        import tempfile
+        import webbrowser
+
+        diag = tk.Toplevel(self.root)
+        diag.title("Actualizaciones desde GitHub")
+        diag.geometry("560x420")
+        diag.resizable(False, False)
+        diag.configure(bg="#F8F9F9")
+        diag.transient(self.root)
+        diag.grab_set()
+
+        frm = ttk.Frame(diag, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frm,
+            text=f"Versión instalada: v{APP_VERSION}   |   Repositorio: {Config.github_repo}",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        lbl_estado = ttk.Label(frm, text="Consultando GitHub Releases...", font=("Segoe UI", 10))
+        lbl_estado.pack(anchor="w", pady=(0, 6))
+
+        txt_notas = ScrolledText(frm, height=11, font=("Segoe UI", 9), wrap="word")
+        txt_notas.pack(fill="both", expand=True, pady=4)
+        txt_notas.configure(state="disabled")
+
+        tk.Label(
+            frm,
+            text="🔒 Seguro: actualizar conserva intactos tu .env, memoria.db, Plantilla-Gastos.xlsx y carpetas de tickets.",
+            bg="#EBF5FB",
+            fg="#1B4F72",
+            font=("Segoe UI", 8, "bold"),
+            wraplength=520,
+            justify="left",
+            padx=8,
+            pady=6,
+        ).pack(fill="x", pady=(6, 4))
+
+        prog_var = tk.DoubleVar(value=0.0)
+        prog = ttk.Progressbar(frm, variable=prog_var, maximum=100.0)
+        prog.pack(fill="x", pady=(2, 6))
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(4, 0))
+
+        state_info: Dict[str, Optional[InfoActualizacion]] = {"info": None}
+
+        btn_github = ttk.Button(
+            btns,
+            text="🌐 Abrir en GitHub",
+            command=lambda: webbrowser.open(
+                (state_info["info"].url_release if state_info["info"] and state_info["info"].url_release
+                 else f"https://github.com/{Config.github_repo}/releases")
+            ),
+        )
+        btn_github.pack(side="left", padx=2)
+
+        btn_aplicar = ttk.Button(btns, text="⬇ Descargar y Actualizar Ahora", style="Primary.TButton", state="disabled")
+        btn_aplicar.pack(side="right", padx=2)
+        ttk.Button(btns, text="Cerrar", command=diag.destroy).pack(side="right", padx=6)
+
+        def _set_notas(texto: str):
+            txt_notas.configure(state="normal")
+            txt_notas.delete("1.0", "end")
+            txt_notas.insert("1.0", texto)
+            txt_notas.configure(state="disabled")
+
+        def _mostrar_resultado(info: InfoActualizacion):
+            if not diag.winfo_exists():
+                return
+            state_info["info"] = info
+            self._info_actualizacion = info
+            if info.hay_nueva:
+                self._mostrar_aviso_nueva_version(info)
+
+            if info.error:
+                lbl_estado.config(text=info.error)
+                _set_notas(
+                    "Cuando publiques una nueva versión con tag (ej. v2.3.1) en GitHub,\n"
+                    "GitHub Actions generará el paquete Windows automáticamente."
+                )
+                if not es_ejecutable_compilado() and (self.base_dir / ".git").exists():
+                    btn_aplicar.config(text="⬇ Actualizar vía git pull", state="normal", command=_hacer_git_pull)
+                return
+
+            if info.hay_nueva:
+                tam_mb = f" ({info.tamano_bytes / (1024 * 1024):.1f} MB)" if info.tamano_bytes else ""
+                lbl_estado.config(text=f"¡Nueva versión disponible: v{info.version_remota}!{tam_mb}")
+                _set_notas(info.notas or info.titulo or "Sin notas de versión.")
+                if es_ejecutable_compilado() and info.url_descarga:
+                    btn_aplicar.config(state="normal", command=lambda: _descargar_e_instalar(info))
+                elif not es_ejecutable_compilado() and (self.base_dir / ".git").exists():
+                    btn_aplicar.config(text="⬇ Actualizar vía git pull", state="normal", command=_hacer_git_pull)
+                elif info.url_descarga:
+                    btn_aplicar.config(
+                        text="⬇ Descargar ZIP en Descargas",
+                        state="normal",
+                        command=lambda: _descargar_zip_solo(info),
+                    )
+            else:
+                lbl_estado.config(text=f"Ya tenés la última versión (v{APP_VERSION}).")
+                _set_notas(info.notas or "Sin novedades pendientes.")
+                if not es_ejecutable_compilado() and (self.base_dir / ".git").exists():
+                    btn_aplicar.config(text="🔄 Sincronizar git pull", state="normal", command=_hacer_git_pull)
+
+        def _hacer_git_pull():
+            btn_aplicar.config(state="disabled")
+            lbl_estado.config(text="Ejecutando git pull --ff-only...")
+            ok, msg = actualizar_desde_git(self.base_dir)
+            if ok:
+                messagebox.showinfo("Actualizado", f"{msg}\n\nReiniciá la aplicación para aplicar los cambios.", parent=diag)
+                diag.destroy()
+            else:
+                messagebox.showerror("Error al actualizar", msg, parent=diag)
+                btn_aplicar.config(state="normal")
+
+        def _descargar_zip_solo(info: InfoActualizacion):
+            dest = Path.home() / "Downloads" / (info.nombre_asset or "FudoExtractor-Windows.zip")
+            btn_aplicar.config(state="disabled")
+            lbl_estado.config(text=f"Descargando {dest.name}...")
+
+            def _run():
+                try:
+                    descargar_actualizacion(
+                        info.url_descarga,
+                        dest,
+                        on_progreso=lambda d, t: self.root.after(0, lambda: prog_var.set((d * 100.0 / t) if t else 50.0)),
+                    )
+                    self.root.after(0, lambda: messagebox.showinfo("Descarga completa", f"Guardado en:\n{dest}", parent=diag))
+                except Exception as exc:
+                    self.root.after(0, lambda: messagebox.showerror("Error", str(exc), parent=diag))
+                finally:
+                    self.root.after(0, lambda: btn_aplicar.config(state="normal") if diag.winfo_exists() else None)
+
+            threading.Thread(target=_run, daemon=True).start()
+
+        def _descargar_e_instalar(info: InfoActualizacion):
+            btn_aplicar.config(state="disabled")
+            lbl_estado.config(text=f"Descargando v{info.version_remota} desde GitHub...")
+            tmp_zip = Path(tempfile.gettempdir()) / f"FudoExtractor_{info.version_remota}.zip"
+
+            def _run():
+                try:
+                    descargar_actualizacion(
+                        info.url_descarga,
+                        tmp_zip,
+                        on_progreso=lambda d, t: self.root.after(0, lambda: prog_var.set((d * 100.0 / t) if t else 50.0)),
+                    )
+                    self.root.after(0, lambda: lbl_estado.config(text="Preparando actualización y reiniciando..."))
+                    lanzar_actualizacion_windows(tmp_zip, self.base_dir, reiniciar=True)
+                    self.root.after(300, self.root.destroy)
+                except Exception as exc:
+                    self.root.after(0, lambda: messagebox.showerror("Error al actualizar", str(exc), parent=diag))
+                    self.root.after(0, lambda: btn_aplicar.config(state="normal") if diag.winfo_exists() else None)
+
+            threading.Thread(target=_run, daemon=True).start()
+
+        threading.Thread(target=lambda: self.root.after(0, _mostrar_resultado, consultar_ultima_version()), daemon=True).start()
 
 
 def iniciar_app():

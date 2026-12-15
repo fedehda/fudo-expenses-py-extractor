@@ -26,8 +26,9 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
+from fudo.actualizador import actualizar_desde_git, consultar_ultima_version
 from fudo.catalogo import CatalogoFudo
-from fudo.config import BASE_DIR, Config, EXTENSIONES_VALIDAS, clave_valida
+from fudo.config import APP_VERSION, BASE_DIR, Config, EXTENSIONES_VALIDAS, clave_valida
 from fudo.evaluador import ejecutar_evaluacion
 from fudo.excel import GestorExcel, aprender_de_excel
 from fudo.extractores import MotorIA
@@ -113,7 +114,38 @@ def main():
         action="store_true",
         help="Renombrar automáticamente las imágenes procesadas en formato fecha_proveedor.ext"
     )
+    parser.add_argument(
+        "--version", "-v",
+        action="store_true",
+        help="Mostrar la versión instalada de FudoExtractor"
+    )
+    parser.add_argument(
+        "--actualizar",
+        action="store_true",
+        help="Consultar actualizaciones disponibles en GitHub Releases"
+    )
     args = parser.parse_args()
+
+    if args.version:
+        print(f"FudoExtractor v{APP_VERSION}")
+        return
+
+    if args.actualizar:
+        info = consultar_ultima_version()
+        print(f"[*] Versión actual: v{info.version_actual} ({Config.github_repo})")
+        if info.error:
+            print(f"[i] {info.error}")
+        elif info.hay_nueva:
+            print(f"[!] Nueva versión disponible: v{info.version_remota}")
+            if info.url_descarga:
+                print(f"    Descarga: {info.url_descarga}")
+            print(f"    Release:  {info.url_release}")
+        else:
+            print("[OK] Ya tenés la última versión instalada.")
+        if (BASE_DIR / ".git").exists() and not getattr(sys, "frozen", False):
+            ok, msg = actualizar_desde_git(BASE_DIR)
+            print(f"[*] git pull: {msg}" if ok else f"[!] git pull: {msg}")
+        return
 
     # Modo 0: Interfaz Gráfica (GUI)
     if args.gui:

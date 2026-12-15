@@ -1,0 +1,72 @@
+name: Release FudoExtractor Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Tag de versión opcional para ejecución manual (ej. v2.3.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Instalar dependencias
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Ejecutar pruebas unitarias
+        shell: pwsh
+        run: |
+          pytest pruebas/unit -v
+
+      - name: Compilar ejecutable Windows con PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean FudoExtractor.spec
+
+      - name: Empaquetar FudoExtractor-Windows.zip limpio
+        shell: pwsh
+        run: |
+          $dist = "dist\FudoExtractor"
+          if (-not (Test-Path "$dist\FudoExtractor.exe")) {
+            throw "No se generó dist\FudoExtractor\FudoExtractor.exe"
+          }
+          foreach ($f in @("iniciar_gui.bat", ".env.example", "Plantilla-Gastos.xlsx", "README.md")) {
+            if (Test-Path $f) {
+              Copy-Item $f -Destination $dist -Force
+            }
+          }
+          # Seguridad: asegurar que jamás viaje .env ni bases .db en el paquete de release
+          Get-ChildItem -Path $dist -Include ".env","*.db","*.sqlite*" -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Force
+
+          if (Test-Path "FudoExtractor-Windows.zip") {
+            Remove-Item "FudoExtractor-Windows.zip" -Force
+          }
+          Compress-Archive -Path "$dist\*" -DestinationPath "FudoExtractor-Windows.zip" -CompressionLevel Optimal
+
+      - name: Publicar Release en GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          name: FudoExtractor ${{ inputs.tag_name || github.ref_name }}
+          files: FudoExtractor-Windows.zip
+          generate_release_notes: true

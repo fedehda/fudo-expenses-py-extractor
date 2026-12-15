@@ -25,6 +25,10 @@ EXTENSIONES_VALIDAS = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".bmp"}
 # Versión del prompt/esquema: invalida la caché de evaluación cuando cambia.
 VERSION_EXTRACCION = "4"
 
+APP_VERSION = "2.3.0"
+GITHUB_REPO_DEFAULT = "fedehda/fudo-expenses-py-extractor"
+ASSET_ACTUALIZACION = "FudoExtractor-Windows.zip"
+
 
 def clave_valida(valor: str | None) -> bool:
     """Una clave es válida si no está vacía ni es un texto de ejemplo del .env."""
@@ -71,3 +75,8 @@ class Config:
     umbral_huella_gris = float(os.getenv("UMBRAL_HUELLA_GRIS", "0.45") or 0.45)
 
     proveedor_desconocido = "Sin identificar"
+
+    app_version = APP_VERSION
+    github_repo = os.getenv("GITHUB_REPO", GITHUB_REPO_DEFAULT).strip() or GITHUB_REPO_DEFAULT
+    github_token = os.getenv("GITHUB_TOKEN", "").strip()
+    verificar_actualizaciones_inicio = _bool_env("VERIFICAR_ACTUALIZACIONES", True)
