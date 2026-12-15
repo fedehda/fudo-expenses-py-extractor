@@ -160,3 +160,126 @@ def test_extraer_pistas_whatsapp_y_exif_y_regla_usar_exif_si_falta():
         assert res.fecha_final == date(2026, 12, 13)
         assert res.origen == "exif_regla"
         assert res.alertas == []
+
+
+def test_conversor_sin_fecha_limita_a_mes_actual_y_una_semana():
+    # Caso A: mitad de mes -> descarta pistas de hace 15 días o del mes anterior
+    hoy = date(2026, 12, 15)
+    pistas_viejas = [
+        PistaFechaArchivo(fecha=date(2026, 12, 1), fuente="exif", confianza=0.95, detalle="EXIF viejo"),
+        PistaFechaArchivo(fecha=date(2026, 11, 28), fuente="nombre_whatsapp", confianza=0.90, detalle="WA mes ant"),
+    ]
+    res_a = evaluar_fecha_comprobante(
+        fecha_extraida=None,
+        tiene_qr=False,
+        pistas_archivo=pistas_viejas,
+        max_dias=21,
+        max_dias_sin_fecha=7,
+        conversor_mes_actual_sin_fecha=True,
+        hoy=hoy,
+    )
+    assert res_a.fecha_final == hoy
+    assert res_a.fecha_final.year == 2026 and res_a.fecha_final.month == 12
+    assert (hoy - res_a.fecha_final).days <= 7
+    assert res_a.candidatos == []
+
+    # Caso B: inicio de mes -> nunca retrocede al mes anterior aunque falten <= 7 días
+    hoy_inicio = date(2027, 1, 3)
+    pistas_dic = [
+        PistaFechaArchivo(fecha=date(2026, 12, 30), fuente="exif", confianza=0.95, detalle="EXIF fin de año"),
+    ]
+    res_b = evaluar_fecha_comprobante(
+        fecha_extraida=None,
+        tiene_qr=False,
+        pistas_archivo=pistas_dic,
+        max_dias=21,
+        max_dias_sin_fecha=7,
+        conversor_mes_actual_sin_fecha=True,
+        hoy=hoy_inicio,
+    )
+    assert res_b.fecha_final.year == 2027 and res_b.fecha_final.month == 1
+    assert (hoy_inicio - res_b.fecha_final).days <= 7
+
+
+def test_comprobante_con_fecha_exacta_en_papel_se_respeta():
+    hoy = date(2026, 12, 15)
+    fecha_papel = date(2026, 12, 2)  # 13 días atrás (> 7 días, <= 21)
+    res = evaluar_fecha_comprobante(
+        fecha_extraida=fecha_papel,
+        tiene_qr=False,
+        max_dias=21,
+        max_dias_sin_fecha=7,
+        conversor_mes_actual_sin_fecha=True,
+        hoy=hoy,
+    )
+    assert res.fecha_final == fecha_papel
+    assert res.origen == "impresa"
+    assert res.alertas == []
+
+
+def test_regla_abuelo_francisco_y_saldos_anteriores_desde_json():
+    import json
+    from datetime import timedelta
+    from fudo.catalogo import CatalogoFudo
+    from fudo.esquema import Articulo, ExtraccionComprobante, TipoDocumento
+    from fudo.extractores import ResultadoIA
+    from fudo.memoria import Memoria
+    from fudo.router import RouterTickets
+    from fudo.validaciones import parsear_fecha
+
+    class _MotorMock:
+        disponible = True
+
+        def __init__(self, ext):
+            self._ext = ext
+
+        def extraer(self, datos, mime, prompt):
+            return ResultadoIA(extraccion=self._ext, motor="GEMINI:mock")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    reglas_json = json.loads((repo_root / "reglas_sugeridas.json").read_text(encoding="utf-8"))
+    assert len(reglas_json) == 2
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        mem = Memoria(tmp / "abuelo.db")
+        cat = CatalogoFudo()
+        for item in reglas_json:
+            mem.guardar_regla(item)
+
+        hoy = date.today()
+        antier = hoy - timedelta(days=min(2, max(0, hoy.day - 1)))
+        img = tmp / f"IMG-{antier.strftime('%Y%m%d')}-WA0007.jpg"
+        Image.new("RGB", (80, 80), color="white").save(img, format="JPEG")
+
+        # Factura de Abuelo Francisco con fecha mal escrita en el papel (año/mes viejo) y saldo anterior
+        ext = ExtraccionComprobante(
+            tipo_documento=TipoDocumento.remito,
+            tiene_nombre_emisor=True,
+            razon_social="Abuelo Francisco",
+            fecha_emision="2024-03-08",
+            tipo_comprobante="Remito",
+            numero_comprobante="0001-00004321",
+            monto_total=205000.0,
+            es_cuenta_corriente=True,
+            saldo_anterior=120000.0,
+            saldo_actual=205000.0,
+            articulos=[
+                Articulo(descripcion="Pan mignon", cantidad="20 kg", cantidad_numerica=20.0, importe=45000.0),
+                Articulo(descripcion="Medialunas", cantidad="10 doc", cantidad_numerica=10.0, importe=40000.0),
+            ],
+        )
+
+        router = RouterTickets(catalogo=cat, memoria=mem, motor_ia=_MotorMock(ext))
+        res = router.procesar(img, lote_id="lote_abuelo", deferir_si_revisar=True)
+
+        assert res.saldo_anterior == 120000.0
+        assert res.fila_gastos["monto"] == 85000.0
+        assert res.fila_gastos["medio_pago"] == "Cta. Cte."
+        assert res.fila_gastos["fecha_pago"] is None
+
+        f_final = parsear_fecha(res.fila_gastos["fecha"])
+        assert f_final == antier
+        assert f_final.year == hoy.year and f_final.month == hoy.month
+        assert (hoy - f_final).days <= 7
+

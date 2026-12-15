@@ -8,10 +8,17 @@ from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
 
 from .catalogo import CatalogoFudo
+from .editor_articulos import EditorArticulosTicket
 from .excel import GestorExcel
 from .fechas import analizar_correlatividad
 from .memoria import Memoria
-from .validaciones import formatear_fecha_fudo, parsear_fecha
+from .precios import (
+    extraer_articulos_de_comentario,
+    formatear_comentario_desde_articulos,
+    separar_prefijo_comentario,
+)
+from .validaciones import formatear_fecha_fudo, parsear_fecha, parsear_monto_ar
+from .visor_comprobante import VisorComprobanteFrame
 
 _MESES_ES = (
     "", "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
@@ -96,6 +103,286 @@ class DialogoFrancosRapidos(tk.Toplevel):
         if self.on_guardado:
             self.on_guardado()
         self.destroy()
+
+
+class DialogoEditarComprobante(tk.Toplevel):
+    """Diálogo completo de dos paneles para editar un comprobante del historial y sus artículos."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        comp: Dict[str, Any],
+        *,
+        memoria: Memoria,
+        catalogo: CatalogoFudo,
+        ruta_archivo: Optional[Path] = None,
+        on_guardado: Optional[Callable[[date], None]] = None,
+    ):
+        super().__init__(parent)
+        self.comp = comp
+        self.memoria = memoria
+        self.catalogo = catalogo
+        self.ruta_archivo = ruta_archivo
+        self.on_guardado = on_guardado
+        self.guardado = False
+        self.fecha_guardada: Optional[date] = None
+
+        titulo_arch = comp.get("archivo") or comp.get("numero_norm") or comp.get("hash", "")[:10]
+        self.title(f"Editar Comprobante — {titulo_arch}")
+        self.geometry("1100x720")
+        self.minsize(880, 560)
+        self.configure(bg="#F8F9F9")
+        self.transient(parent)
+        self.grab_set()
+
+        self.bind("<Control-Return>", lambda _e: self._guardar())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Destroy>", self._on_destroy)
+
+        self._construir_ui()
+
+    def _construir_ui(self):
+        paned = ttk.PanedWindow(self, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=10, pady=(8, 4))
+
+        self.visor = VisorComprobanteFrame(paned, self.ruta_archivo, text=" Comprobante Original ")
+        paned.add(self.visor, weight=5)
+
+        cont_der = ttk.LabelFrame(paned, text=" Datos del Comprobante y Productos ", padding=6)
+        paned.add(cont_der, weight=6)
+        self._construir_formulario(cont_der)
+
+        footer = tk.Frame(self, bg="#EAEDED", pady=8)
+        footer.pack(fill="x", side="bottom", padx=10, pady=(4, 8))
+        ttk.Button(footer, text="Cancelar", command=self.destroy).pack(side="right", padx=6)
+        ttk.Button(
+            footer,
+            text="💾 Guardar Cambios (Ctrl+Enter)",
+            style="Primary.TButton",
+            command=self._guardar,
+        ).pack(side="right", padx=6)
+
+    def _construir_formulario(self, parent: ttk.LabelFrame):
+        canvas = tk.Canvas(parent, bg="#F8F9F9", highlightthickness=0)
+        scroll_y = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        form = ttk.Frame(canvas, padding=6)
+
+        form.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=form, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=scroll_y.set)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll_y.pack(side="right", fill="y")
+        canvas.bind("<Enter>", lambda _e: self._bind_scroll(canvas))
+        canvas.bind("<Leave>", lambda _e: self._unbind_scroll())
+
+        comp = self.comp
+        self.v_fecha = tk.StringVar(value=formatear_fecha_fudo(comp.get("fecha_iso") or comp.get("fecha") or ""))
+        self.v_prov = tk.StringVar(value=comp.get("proveedor_display") or comp.get("proveedor_nombre") or "")
+        self.v_monto = tk.StringVar(value=f"{float(comp.get('monto') or 0.0):.2f}")
+        self.v_monto.trace_add("write", lambda *_: self._actualizar_resumen_articulos())
+        self.v_tipo = tk.StringVar(value=comp.get("tipo") or "Factura B")
+        self.v_nro = tk.StringVar(value=comp.get("numero_norm") or "")
+        self.v_cat = tk.StringVar(value=comp.get("categoria") or "")
+        self.v_mp = tk.StringVar(value=comp.get("medio_pago") or "")
+        self.v_caja = tk.StringVar(value=comp.get("caja") or "")
+
+        provs = sorted(
+            set(self.catalogo.proveedores) | set(self.memoria.listar_nombres_proveedores()),
+            key=str.lower,
+        )
+
+        row_idx = 0
+        ttk.Label(form, text="Fecha (DD-MM-AAAA):").grid(row=row_idx, column=0, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=self.v_fecha, width=22).grid(row=row_idx, column=1, sticky="w", padx=6, pady=3)
+        row_idx += 1
+
+        ttk.Label(form, text="Proveedor:").grid(row=row_idx, column=0, sticky="w", pady=3)
+        ttk.Combobox(form, textvariable=self.v_prov, values=provs, width=36).grid(
+            row=row_idx, column=1, sticky="ew", padx=6, pady=3
+        )
+        row_idx += 1
+
+        ttk.Label(form, text="Monto ($):").grid(row=row_idx, column=0, sticky="w", pady=3)
+        f_monto = ttk.Frame(form)
+        f_monto.grid(row=row_idx, column=1, sticky="w", padx=6, pady=3)
+        ttk.Entry(f_monto, textvariable=self.v_monto, width=18).pack(side="left")
+        ttk.Button(f_monto, text="×100", width=5, command=lambda: self._multiplicar_monto(100)).pack(
+            side="left", padx=(6, 2)
+        )
+        ttk.Button(f_monto, text="×1000", width=6, command=lambda: self._multiplicar_monto(1000)).pack(
+            side="left", padx=2
+        )
+        row_idx += 1
+
+        ttk.Label(form, text="Tipo Comprobante:").grid(row=row_idx, column=0, sticky="w", pady=3)
+        ttk.Combobox(
+            form, textvariable=self.v_tipo, values=self.catalogo.tipos_comprobante, width=28
+        ).grid(row=row_idx, column=1, sticky="w", padx=6, pady=3)
+        row_idx += 1
+
+        ttk.Label(form, text="N° Comprobante:").grid(row=row_idx, column=0, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=self.v_nro, width=28).grid(row=row_idx, column=1, sticky="w", padx=6, pady=3)
+        row_idx += 1
+
+        ttk.Label(form, text="Categoría Fudo:").grid(row=row_idx, column=0, sticky="w", pady=3)
+        ttk.Combobox(form, textvariable=self.v_cat, values=self.catalogo.categorias, width=32).grid(
+            row=row_idx, column=1, sticky="w", padx=6, pady=3
+        )
+        row_idx += 1
+
+        ttk.Label(form, text="Medio de Pago:").grid(row=row_idx, column=0, sticky="w", pady=3)
+        ttk.Combobox(form, textvariable=self.v_mp, values=self.catalogo.medios_pago, width=28).grid(
+            row=row_idx, column=1, sticky="w", padx=6, pady=3
+        )
+        row_idx += 1
+
+        ttk.Label(form, text="Caja:").grid(row=row_idx, column=0, sticky="w", pady=3)
+        ttk.Combobox(form, textvariable=self.v_caja, values=self.catalogo.cajas, width=28).grid(
+            row=row_idx, column=1, sticky="w", padx=6, pady=3
+        )
+        row_idx += 1
+
+        arts_actuales = self.memoria.listar_articulos_comprobante(
+            comp["hash"],
+            numero_comprobante=comp.get("numero_norm"),
+            archivo=comp.get("archivo"),
+            proveedor_id=comp.get("proveedor_id"),
+        )
+        comentario_inicial = str(comp.get("comentario") or "")
+        self._prefijo_comentario, _ = separar_prefijo_comentario(comentario_inicial)
+
+        self.editor_articulos = EditorArticulosTicket(
+            form,
+            articulos=arts_actuales,
+            get_monto_ticket=lambda: parsear_monto_ar(self.v_monto.get()),
+            on_cambio=self._on_articulos_cambiados,
+            on_aplicar_monto=lambda suma: self.v_monto.set(f"{suma:.2f}"),
+            on_importar_comentario=lambda: extraer_articulos_de_comentario(
+                self.txt_comentario.get("1.0", "end").strip(),
+                monto_total=parsear_monto_ar(self.v_monto.get()) or 0.0,
+            ),
+        )
+        self.editor_articulos.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(8, 4))
+        row_idx += 1
+
+        self.v_sync_comentario = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            form,
+            text="Sincronizar comentario automáticamente desde los productos",
+            variable=self.v_sync_comentario,
+            command=self._on_toggle_sync_comentario,
+        ).grid(row=row_idx, column=1, sticky="w", padx=6, pady=(2, 0))
+        row_idx += 1
+
+        ttk.Label(form, text="Comentario:").grid(row=row_idx, column=0, sticky="nw", pady=4)
+        self.txt_comentario = tk.Text(form, height=3, width=38, font=("Segoe UI", 9), wrap="word")
+        self.txt_comentario.insert("1.0", comentario_inicial)
+        self.txt_comentario.grid(row=row_idx, column=1, sticky="ew", padx=6, pady=4)
+        row_idx += 1
+
+        form.columnconfigure(1, weight=1)
+
+    def _multiplicar_monto(self, factor: int):
+        val = parsear_monto_ar(self.v_monto.get())
+        if val is not None and val > 0:
+            self.v_monto.set(f"{round(val * factor, 2):.2f}")
+
+    def _actualizar_resumen_articulos(self):
+        if getattr(self, "editor_articulos", None) is not None:
+            self.editor_articulos.actualizar_resumen()
+
+    def _on_articulos_cambiados(self):
+        if getattr(self, "v_sync_comentario", None) and self.v_sync_comentario.get():
+            self._sincronizar_comentario()
+
+    def _on_toggle_sync_comentario(self):
+        if self.v_sync_comentario.get():
+            self._sincronizar_comentario()
+
+    def _sincronizar_comentario(self):
+        prefijo_actual, _ = separar_prefijo_comentario(self.txt_comentario.get("1.0", "end").strip())
+        prefijo = prefijo_actual or self._prefijo_comentario
+        nuevo = formatear_comentario_desde_articulos(
+            self.editor_articulos.obtener_articulos(),
+            razon_social=self.v_prov.get().strip(),
+            prefijo=prefijo,
+        )
+        self.txt_comentario.delete("1.0", "end")
+        self.txt_comentario.insert("1.0", nuevo)
+
+    def _bind_scroll(self, widget: tk.Canvas):
+        def _scroll(e):
+            if getattr(e, "delta", 0):
+                step = -1 if e.delta > 0 else 1
+                widget.yview_scroll(step, "units")
+
+        self.bind_all("<MouseWheel>", _scroll)
+
+    def _unbind_scroll(self):
+        try:
+            self.unbind_all("<MouseWheel>")
+        except tk.TclError:
+            pass
+
+    def _on_destroy(self, event):
+        if event.widget is self:
+            self._unbind_scroll()
+
+    def _guardar(self):
+        f_dt = parsear_fecha(self.v_fecha.get().strip())
+        if not f_dt:
+            messagebox.showwarning("Fecha inválida", "Ingresá una fecha válida (ej. 14-12-2026).", parent=self)
+            return
+        m_val = parsear_monto_ar(self.v_monto.get())
+        if m_val is None or m_val < 0:
+            messagebox.showwarning("Monto inválido", "Ingresá un monto numérico válido.", parent=self)
+            return
+
+        prov_n = self.v_prov.get().strip() or "Sin identificar"
+        mem_p = self.memoria.buscar_por_nombre(prov_n)
+        pid = mem_p["id"] if mem_p else self.comp.get("proveedor_id")
+
+        fecha_str = f_dt.strftime("%d-%m-%Y")
+        tipo_val = self.v_tipo.get().strip() or None
+        nro_val = self.v_nro.get().strip() or None
+        cat_val = self.v_cat.get().strip() or None
+        mp_val = self.v_mp.get().strip() or None
+        caja_val = self.v_caja.get().strip() or None
+        comentario_val = self.txt_comentario.get("1.0", "end").strip()
+        arts_editados = self.editor_articulos.obtener_articulos()
+
+        self.memoria.actualizar_comprobante(
+            self.comp["hash"],
+            fecha=fecha_str,
+            monto=m_val,
+            proveedor_nombre=prov_n,
+            proveedor_id=pid,
+            tipo=tipo_val,
+            numero_norm=nro_val,
+            categoria=cat_val,
+            medio_pago=mp_val,
+            caja=caja_val,
+            comentario=comentario_val or None,
+            fecha_origen="editada_historial",
+        )
+        self.memoria.reemplazar_articulos_de_comprobante(
+            self.comp["hash"],
+            fecha=fecha_str,
+            proveedor_id=pid,
+            proveedor_nombre=prov_n,
+            articulos=arts_editados,
+            tipo_comprobante=tipo_val,
+            numero_comprobante=nro_val,
+            archivo=self.comp.get("archivo"),
+        )
+
+        self.guardado = True
+        self.fecha_guardada = f_dt
+        self.destroy()
+        if self.on_guardado:
+            self.on_guardado(f_dt)
 
 
 class TabHistorialCalendario(ttk.Frame):
@@ -262,6 +549,7 @@ class TabHistorialCalendario(ttk.Frame):
         self.tree_comp.configure(yscrollcommand=sy.set)
         self.tree_comp.pack(side="left", fill="both", expand=True)
         sy.pack(side="right", fill="y")
+        self.tree_comp.bind("<Double-1>", self._on_doble_clic_comp)
 
         btns = ttk.Frame(parent)
         btns.pack(fill="x", pady=(6, 0))
@@ -485,90 +773,52 @@ class TabHistorialCalendario(ttk.Frame):
         h = sel[0]
         return next((c for c in self._comps_actuales if c["hash"] == h), None)
 
+    def _resolver_ruta_archivo(self, nombre: Optional[str]) -> Optional[Path]:
+        if not nombre:
+            return None
+        for carpeta in (self.base_dir / "procesados", self.base_dir / "input_tickets", self.base_dir):
+            cand = carpeta / nombre
+            if cand.exists():
+                return cand
+        return None
+
+    def _on_doble_clic_comp(self, event):
+        if self.tree_comp.identify_region(event.x, event.y) in ("cell", "tree"):
+            self._editar_seleccionado()
+
     def _editar_seleccionado(self):
         comp = self._obtener_seleccionado()
         if not comp:
             return
 
-        diag = tk.Toplevel(self)
-        diag.title(f"Editar Comprobante — {comp.get('archivo') or ''}")
-        diag.geometry("460x320")
-        diag.resizable(False, False)
-        diag.transient(self)
-        diag.grab_set()
+        ruta_arch = self._resolver_ruta_archivo(comp.get("archivo"))
 
-        frm = ttk.Frame(diag, padding=14)
-        frm.pack(fill="both", expand=True)
-
-        v_fecha = tk.StringVar(value=formatear_fecha_fudo(comp.get("fecha_iso") or comp.get("fecha") or ""))
-        v_prov = tk.StringVar(value=comp.get("proveedor_display") or "")
-        v_monto = tk.StringVar(value=f"{float(comp.get('monto') or 0.0):.2f}")
-        v_tipo = tk.StringVar(value=comp.get("tipo") or "Factura B")
-        v_nro = tk.StringVar(value=comp.get("numero_norm") or "")
-
-        provs = sorted(set(self.catalogo.proveedores) | set(self.memoria.listar_nombres_proveedores()), key=str.lower)
-
-        ttk.Label(frm, text="Fecha (DD-MM-AAAA):").grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_fecha, width=22).grid(row=0, column=1, sticky="w", padx=6, pady=4)
-
-        ttk.Label(frm, text="Proveedor:").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_prov, values=provs, width=32).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
-
-        ttk.Label(frm, text="Monto ($):").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_monto, width=22).grid(row=2, column=1, sticky="w", padx=6, pady=4)
-
-        ttk.Label(frm, text="Tipo Comprobante:").grid(row=3, column=0, sticky="w", pady=4)
-        ttk.Combobox(frm, textvariable=v_tipo, values=self.catalogo.tipos_comprobante, width=24).grid(row=3, column=1, sticky="w", padx=6, pady=4)
-
-        ttk.Label(frm, text="N° Comprobante:").grid(row=4, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=v_nro, width=24).grid(row=4, column=1, sticky="w", padx=6, pady=4)
-
-        frm.columnconfigure(1, weight=1)
-
-        def _guardar():
-            f_dt = parsear_fecha(v_fecha.get().strip())
-            if not f_dt:
-                messagebox.showwarning("Fecha inválida", "Ingresá una fecha válida (ej. 14-12-2026).", parent=diag)
-                return
-            try:
-                m_val = round(float(v_monto.get().strip().replace(",", ".")), 2)
-            except ValueError:
-                messagebox.showwarning("Monto inválido", "Ingresá un monto numérico válido.", parent=diag)
-                return
-
-            prov_n = v_prov.get().strip() or "Sin identificar"
-            mem_p = self.memoria.buscar_por_nombre(prov_n)
-            pid = mem_p["id"] if mem_p else comp.get("proveedor_id")
-
-            self.memoria.actualizar_comprobante(
-                comp["hash"],
-                fecha=f_dt.strftime("%d-%m-%Y"),
-                monto=m_val,
-                proveedor_nombre=prov_n,
-                proveedor_id=pid,
-                tipo=v_tipo.get().strip() or None,
-                numero_norm=v_nro.get().strip() or None,
-                fecha_origen="editada_historial",
-            )
+        def _on_guardado(f_dt: date):
             self._fecha_sel = f_dt
             self._anio, self._mes = f_dt.year, f_dt.month
-            diag.destroy()
             self.refrescar()
             if self.on_historial_cambiado:
                 self.on_historial_cambiado()
 
-        ttk.Button(diag, text="💾 Guardar Cambios", style="Primary.TButton", command=_guardar).pack(pady=10)
+        dlg = DialogoEditarComprobante(
+            self,
+            comp,
+            memoria=self.memoria,
+            catalogo=self.catalogo,
+            ruta_archivo=ruta_arch,
+            on_guardado=_on_guardado,
+        )
+        self.wait_window(dlg)
 
     def _abrir_archivo_seleccionado(self):
         comp = self._obtener_seleccionado()
         if not comp or not comp.get("archivo"):
             return
         nombre = comp["archivo"]
-        for carpeta in (self.base_dir / "procesados", self.base_dir / "input_tickets", self.base_dir):
-            cand = carpeta / nombre
-            if cand.exists():
-                os.startfile(cand)
-                return
+        cand = self._resolver_ruta_archivo(nombre)
+        if cand is not None:
+            os.startfile(cand)
+            return
         messagebox.showinfo("Archivo no encontrado", f"No se encontró '{nombre}' en procesados/ ni input_tickets/.", parent=self)
 
     def _eliminar_seleccionado(self):

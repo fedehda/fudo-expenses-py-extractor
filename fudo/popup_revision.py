@@ -2,21 +2,24 @@
 y consolidar correcciones directamente en memoria.db para los siguientes tickets del lote.
 """
 from dataclasses import dataclass, field
-import os
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
 
-from PIL import Image, ImageTk
-
 from .catalogo import CatalogoFudo
 from .dialogo_reglas import DialogoEditorRegla, prefill_desde_resultado
+from .editor_articulos import EditorArticulosTicket
 from .huella import senales_de
-from .imagen import abrir_imagen
 from .memoria import Memoria
+from .precios import (
+    extraer_articulos_de_comentario,
+    formatear_comentario_desde_articulos,
+    separar_prefijo_comentario,
+)
 from .router import ResultadoProcesamiento
 from .validaciones import cuit_valido, formatear_cuit, parsear_monto_ar, solo_digitos
+from .visor_comprobante import VisorComprobanteFrame
 
 
 @dataclass
@@ -81,26 +84,11 @@ class DialogoRevisionComprobante(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
 
-        # Estado del visor de imagen
-        self._img_original: Optional[Image.Image] = abrir_imagen(self.ruta_archivo)
-        self._angulo = 0
-        self._zoom: Optional[float] = None  # None = ajustar al ancho del panel
-        self._photo_ref: Optional[ImageTk.PhotoImage] = None
-
-        # Precalcular suma de artículos limpios
-        arts = res.extraccion.articulos if res.extraccion else []
-        self._cant_articulos = len(arts)
-        self._suma_articulos = round(
-            sum(float(a.importe) for a in arts if getattr(a, "importe", None) is not None),
-            2,
-        )
-
         self._construir_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_omitir)
         self.bind("<Control-Return>", lambda _e: self._on_confirmar())
         self.bind("<Destroy>", self._on_destroy)
 
-        self.after(60, self._refrescar_imagen)
         self.focus_set()
 
     # ------------------------------------------------------------------ UI
@@ -136,9 +124,8 @@ class DialogoRevisionComprobante(tk.Toplevel):
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=10, pady=4)
 
-        frame_visor = ttk.LabelFrame(paned, text=" Comprobante Original ", padding=6)
-        paned.add(frame_visor, weight=5)
-        self._construir_visor(frame_visor)
+        self.visor = VisorComprobanteFrame(paned, self.ruta_archivo, text=" Comprobante Original ")
+        paned.add(self.visor, weight=5)
 
         frame_form_cont = ttk.LabelFrame(paned, text=" Corrección Rápida y Memoria ", padding=6)
         paned.add(frame_form_cont, weight=6)
@@ -187,46 +174,6 @@ class DialogoRevisionComprobante(tk.Toplevel):
             command=self._on_confirmar,
         )
         btn_conf.pack(side="right", padx=8)
-
-    def _construir_visor(self, parent: ttk.LabelFrame):
-        toolbar = ttk.Frame(parent)
-        toolbar.pack(fill="x", pady=(0, 6))
-
-        ttk.Button(toolbar, text="🔍+", width=5, command=lambda: self._cambiar_zoom(1.25)).pack(side="left", padx=2)
-        ttk.Button(toolbar, text="🔍-", width=5, command=lambda: self._cambiar_zoom(0.8)).pack(side="left", padx=2)
-        ttk.Button(toolbar, text="↻ Rotar", width=8, command=self._rotar_imagen).pack(side="left", padx=2)
-        ttk.Button(toolbar, text="Ajustar", width=8, command=self._ajustar_imagen).pack(side="left", padx=2)
-        ttk.Button(toolbar, text="Abrir archivo", command=self._abrir_externo).pack(side="right", padx=2)
-
-        if self._img_original is None:
-            panel_pdf = tk.Frame(parent, bg="#EAECEE")
-            panel_pdf.pack(fill="both", expand=True)
-            msg = (
-                f"Vista previa no disponible para '{self.ruta_archivo.suffix.upper() or 'archivo'}'.\n"
-                "Abrilo con el visor del sistema para revisar los datos."
-            )
-            tk.Label(panel_pdf, text=msg, bg="#EAECEE", fg="#2C3E50", font=("Segoe UI", 10)).pack(pady=(80, 12))
-            ttk.Button(panel_pdf, text="Abrir en visor del sistema", style="Primary.TButton", command=self._abrir_externo).pack()
-            self.canvas_img = None
-            return
-
-        cont_canvas = ttk.Frame(parent)
-        cont_canvas.pack(fill="both", expand=True)
-
-        self.canvas_img = tk.Canvas(cont_canvas, bg="#2C3E50", highlightthickness=0)
-        scroll_y = ttk.Scrollbar(cont_canvas, orient="vertical", command=self.canvas_img.yview)
-        scroll_x = ttk.Scrollbar(cont_canvas, orient="horizontal", command=self.canvas_img.xview)
-        self.canvas_img.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
-
-        self.canvas_img.grid(row=0, column=0, sticky="nsew")
-        scroll_y.grid(row=0, column=1, sticky="ns")
-        scroll_x.grid(row=1, column=0, sticky="ew")
-        cont_canvas.rowconfigure(0, weight=1)
-        cont_canvas.columnconfigure(0, weight=1)
-
-        self.canvas_img.bind("<Configure>", lambda _e: self._on_canvas_img_resize())
-        self.canvas_img.bind("<Enter>", lambda _e: self._bind_scroll(self.canvas_img))
-        self.canvas_img.bind("<Leave>", lambda _e: self._unbind_scroll())
 
     def _construir_formulario(self, parent: ttk.LabelFrame):
         # Contenedor scrollable para adaptarse a pantallas más pequeñas
@@ -426,6 +373,21 @@ class DialogoRevisionComprobante(tk.Toplevel):
                         style="Action.TButton",
                         command=lambda v=sug.valor_sugerido: self.var_monto.set(f"{v:.2f}"),
                     ).pack(anchor="w", fill="x", pady=1)
+                elif str(sug.objetivo).startswith("articulo:"):
+                    try:
+                        idx_art = int(str(sug.objetivo).split(":", 1)[1])
+                    except ValueError:
+                        idx_art = -1
+                    if idx_art >= 0:
+                        ttk.Button(
+                            card_esc,
+                            text=(
+                                f"Aplicar ×{sug.factor} al ítem #{idx_art + 1} "
+                                f"(${sug.valor_actual:,.2f} -> ${sug.valor_sugerido:,.2f})"
+                            ),
+                            style="Action.TButton",
+                            command=lambda i=idx_art, fac=sug.factor: self.editor_articulos.aplicar_escala_indice(i, fac),
+                        ).pack(anchor="w", fill="x", pady=1)
                 else:
                     tk.Label(
                         card_esc,
@@ -508,15 +470,37 @@ class DialogoRevisionComprobante(tk.Toplevel):
         ).grid(row=row_idx, column=1, sticky="w", padx=6, pady=4)
         row_idx += 1
 
-        ttk.Label(form, text="Comentario / Artículos:").grid(row=row_idx, column=0, sticky="nw", pady=4)
-        self.txt_comentario = tk.Text(form, height=4, width=38, font=("Segoe UI", 9), wrap="word")
-        self.txt_comentario.insert("1.0", str(fila.get("comentario", "")))
-        self.txt_comentario.grid(row=row_idx, column=1, sticky="ew", padx=6, pady=4)
+        comentario_inicial = str(fila.get("comentario", ""))
+        self._prefijo_comentario, _ = separar_prefijo_comentario(comentario_inicial)
+        arts_iniciales = list(ext.articulos) if ext and ext.articulos else []
+
+        self.editor_articulos = EditorArticulosTicket(
+            form,
+            articulos=arts_iniciales,
+            get_monto_ticket=lambda: _parsear_importe_ui(self.var_monto.get()),
+            on_cambio=self._on_articulos_cambiados,
+            on_aplicar_monto=lambda suma: self.var_monto.set(f"{suma:.2f}"),
+            on_importar_comentario=lambda: extraer_articulos_de_comentario(
+                self.txt_comentario.get("1.0", "end").strip(),
+                monto_total=_parsear_importe_ui(self.var_monto.get()) or 0.0,
+            ),
+        )
+        self.editor_articulos.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(6, 4))
         row_idx += 1
 
-        self.lbl_resumen_arts = tk.Label(form, text="", bg="#F8F9F9", fg="#566573", font=("Segoe UI", 8))
-        self.lbl_resumen_arts.grid(row=row_idx, column=1, sticky="w", padx=6, pady=(0, 2))
-        self._actualizar_resumen_articulos()
+        self.var_sync_comentario = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            form,
+            text="Sincronizar comentario automáticamente desde los productos",
+            variable=self.var_sync_comentario,
+            command=self._on_toggle_sync_comentario,
+        ).grid(row=row_idx, column=1, sticky="w", padx=6, pady=(2, 0))
+        row_idx += 1
+
+        ttk.Label(form, text="Comentario:").grid(row=row_idx, column=0, sticky="nw", pady=4)
+        self.txt_comentario = tk.Text(form, height=3, width=38, font=("Segoe UI", 9), wrap="word")
+        self.txt_comentario.insert("1.0", comentario_inicial)
+        self.txt_comentario.grid(row=row_idx, column=1, sticky="ew", padx=6, pady=4)
         row_idx += 1
 
         if self.res.impuestos_total > 0 or self.res.resumen_impuestos:
@@ -578,59 +562,6 @@ class DialogoRevisionComprobante(tk.Toplevel):
         if event.widget is self:
             self._unbind_scroll()
 
-    def _on_canvas_img_resize(self):
-        if self._zoom is None:
-            self._refrescar_imagen()
-
-    def _refrescar_imagen(self):
-        if self._img_original is None or not getattr(self, "canvas_img", None):
-            return
-        img = self._img_original
-        if self._angulo:
-            img = img.rotate(-self._angulo, expand=True)
-
-        cw = max(self.canvas_img.winfo_width(), 420)
-        ch = max(self.canvas_img.winfo_height(), 460)
-
-        if self._zoom is None:
-            escala = min((cw - 16) / img.width, (ch - 16) / img.height, 1.0)
-            escala = max(escala, 0.15)
-        else:
-            escala = self._zoom
-
-        nuevo_w = max(1, int(img.width * escala))
-        nuevo_h = max(1, int(img.height * escala))
-        img_res = img.resize((nuevo_w, nuevo_h), Image.Resampling.LANCZOS)
-
-        self._photo_ref = ImageTk.PhotoImage(img_res)
-        self.canvas_img.delete("all")
-        self.canvas_img.create_image(0, 0, anchor="nw", image=self._photo_ref)
-        self.canvas_img.configure(scrollregion=(0, 0, nuevo_w, nuevo_h))
-
-    def _cambiar_zoom(self, factor: float):
-        if self._img_original is None or not getattr(self, "canvas_img", None):
-            return
-        if self._zoom is None:
-            cw = max(self.canvas_img.winfo_width(), 420)
-            ch = max(self.canvas_img.winfo_height(), 460)
-            self._zoom = min((cw - 16) / self._img_original.width, (ch - 16) / self._img_original.height, 1.0)
-        self._zoom = max(0.15, min(4.0, self._zoom * factor))
-        self._refrescar_imagen()
-
-    def _rotar_imagen(self):
-        if self._img_original is None:
-            return
-        self._angulo = (self._angulo + 90) % 360
-        self._refrescar_imagen()
-
-    def _ajustar_imagen(self):
-        self._zoom = None
-        self._refrescar_imagen()
-
-    def _abrir_externo(self):
-        if self.ruta_archivo.exists():
-            os.startfile(self.ruta_archivo)
-
     def _seleccionar_candidato(self, nombre: str):
         self.var_proveedor.set(nombre)
         self._on_proveedor_elegido()
@@ -679,17 +610,29 @@ class DialogoRevisionComprobante(tk.Toplevel):
             self.lbl_cuit_estado.config(text="✘ CUIT inválido", fg="#C0392B")
 
     def _actualizar_resumen_articulos(self):
-        monto = _parsear_importe_ui(self.var_monto.get())
-        if self._cant_articulos == 0:
-            self.lbl_resumen_arts.config(text="Sin líneas de artículos detalladas.")
-            return
-        if monto is None or self._suma_articulos <= 0:
-            self.lbl_resumen_arts.config(text=f"Artículos detectados: {self._cant_articulos}")
-            return
-        dif = round(monto - self._suma_articulos, 2)
-        self.lbl_resumen_arts.config(
-            text=f"Artículos: {self._cant_articulos} | Suma ítems: ${self._suma_articulos:,.2f} | Dif. vs Monto: ${dif:,.2f}"
+        if getattr(self, "editor_articulos", None) is not None:
+            self.editor_articulos.actualizar_resumen()
+
+    def _on_articulos_cambiados(self):
+        if getattr(self, "var_sync_comentario", None) and self.var_sync_comentario.get():
+            self._sincronizar_comentario()
+
+    def _on_toggle_sync_comentario(self):
+        if self.var_sync_comentario.get():
+            self._sincronizar_comentario()
+
+    def _sincronizar_comentario(self):
+        ext = self.res.extraccion
+        razon = self.var_proveedor.get().strip() or (ext.razon_social if ext else None)
+        prefijo_actual, _ = separar_prefijo_comentario(self.txt_comentario.get("1.0", "end").strip())
+        prefijo = prefijo_actual or self._prefijo_comentario
+        nuevo = formatear_comentario_desde_articulos(
+            self.editor_articulos.obtener_articulos(),
+            razon_social=razon,
+            prefijo=prefijo,
         )
+        self.txt_comentario.delete("1.0", "end")
+        self.txt_comentario.insert("1.0", nuevo)
 
     # ------------------------------------------------------------------ Acciones
     def _on_confirmar(self):
@@ -721,6 +664,7 @@ class DialogoRevisionComprobante(tk.Toplevel):
             cuit_raw = ""
 
         saldo_ant = _parsear_importe_ui(self.var_saldo_ant.get())
+        arts_editados = self.editor_articulos.obtener_articulos()
         correcciones: Dict[str, Any] = {
             "proveedor": prov,
             "cuit": cuit_raw,
@@ -732,6 +676,7 @@ class DialogoRevisionComprobante(tk.Toplevel):
             "medio_pago": self.var_medio_pago.get().strip(),
             "caja": self.var_caja.get().strip(),
             "comentario": self.txt_comentario.get("1.0", "end").strip(),
+            "articulos": arts_editados,
         }
         if saldo_ant is not None:
             correcciones["saldo_anterior"] = saldo_ant

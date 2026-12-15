@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from statistics import median
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -403,3 +403,135 @@ def extraer_articulos_de_comentario(comentario: Optional[str], monto_total: floa
             })
 
     return items
+
+
+_RE_PREFIJO_CORCHETES = re.compile(r"^((?:\[[^\]]*\]\s*)+)")
+
+
+def separar_prefijo_comentario(comentario: Optional[str]) -> Tuple[str, str]:
+    """Separa prefijos iniciales entre corchetes (ej. '[Huella 95%] ') del detalle de artículos."""
+    if not comentario:
+        return "", ""
+    texto = str(comentario).strip()
+    if not texto:
+        return "", ""
+    m = _RE_PREFIJO_CORCHETES.match(texto)
+    if not m:
+        return "", texto
+    prefijo = m.group(1).strip()
+    if prefijo:
+        prefijo = f"{prefijo} "
+    resto = texto[m.end():].strip()
+    return prefijo, resto
+
+
+def _a_float_opcional(valor: Any) -> Optional[float]:
+    """Convierte valores numéricos o cadenas ARS en float opcional preservando None/vacíos."""
+    if valor is None or isinstance(valor, bool):
+        return None
+    if isinstance(valor, (int, float)):
+        return round(float(valor), 4)
+    s = str(valor).strip()
+    if not s:
+        return None
+    val = parsear_monto_ar(s)
+    if val == 0.0 and not re.search(r"\d", s):
+        return None
+    return val
+
+
+def normalizar_dict_articulo(art: Any) -> Dict[str, Any]:
+    """Normaliza Articulo (Pydantic), ItemHistorico (dataclass) o dict de UI a un dict homogéneo."""
+    if isinstance(art, dict):
+        desc = art.get("descripcion") or art.get("producto_original") or ""
+        cant_raw = art.get("cantidad")
+        if cant_raw is None:
+            cant_raw = art.get("cantidad_texto")
+        cant_num_raw = art.get("cantidad_numerica")
+        unidad_raw = art.get("unidad_medida")
+        p_unit_raw = art.get("precio_unitario")
+        imp_raw = art.get("importe")
+        if imp_raw is None:
+            imp_raw = art.get("importe_total")
+        imp_trib_raw = art.get("impuestos")
+    else:
+        desc = getattr(art, "descripcion", None) or getattr(art, "producto_original", None) or ""
+        cant_raw = getattr(art, "cantidad", None)
+        if cant_raw is None:
+            cant_raw = getattr(art, "cantidad_texto", None)
+        cant_num_raw = getattr(art, "cantidad_numerica", None)
+        unidad_raw = getattr(art, "unidad_medida", None)
+        p_unit_raw = getattr(art, "precio_unitario", None)
+        imp_raw = getattr(art, "importe", None)
+        if imp_raw is None:
+            imp_raw = getattr(art, "importe_total", None)
+        imp_trib_raw = getattr(art, "impuestos", None)
+
+    descripcion = str(desc).strip()
+    cant_txt = str(cant_raw).strip() if cant_raw is not None and str(cant_raw).strip() else None
+    cant_num = _a_float_opcional(cant_num_raw)
+    if cant_num is None and cant_txt:
+        m_num = re.match(r"^\s*(\d+(?:[.,]\d+)?)\b", cant_txt)
+        if m_num:
+            try:
+                cant_num = float(m_num.group(1).replace(",", "."))
+            except ValueError:
+                cant_num = None
+    if cant_txt is None and cant_num is not None:
+        cant_txt = str(int(cant_num)) if float(cant_num).is_integer() else f"{cant_num:g}"
+
+    unidad = str(unidad_raw).strip() if unidad_raw is not None and str(unidad_raw).strip() else None
+    importe = _a_float_opcional(imp_raw)
+    if importe is not None:
+        importe = round(importe, 2)
+    p_unit_in = _a_float_opcional(p_unit_raw)
+    if p_unit_in is not None:
+        p_unit_in = round(p_unit_in, 2)
+    p_unit = inferir_precio_unitario(importe, cant_num, p_unit_in)
+    if p_unit is None and p_unit_in is not None:
+        p_unit = p_unit_in
+
+    impuestos = _a_float_opcional(imp_trib_raw)
+    impuestos = round(impuestos, 2) if impuestos is not None else 0.0
+
+    return {
+        "descripcion": descripcion,
+        "cantidad": cant_txt,
+        "cantidad_numerica": cant_num,
+        "unidad_medida": unidad,
+        "precio_unitario": p_unit,
+        "importe": importe,
+        "impuestos": impuestos,
+    }
+
+
+def formatear_comentario_desde_articulos(
+    articulos: Iterable[Any],
+    razon_social: Optional[str] = None,
+    prefijo: str = "",
+) -> str:
+    """Construye el comentario estándar de Fudo a partir de la lista de artículos del ticket."""
+    partes: List[str] = []
+    for raw in articulos or []:
+        art = normalizar_dict_articulo(raw)
+        desc = art["descripcion"]
+        if not desc:
+            continue
+        txt = desc
+        cant = art["cantidad"]
+        unidad = art["unidad_medida"]
+        if cant:
+            if unidad and not re.search(r"[a-zA-Z]", cant):
+                txt = f"{cant} {unidad} {txt}"
+            else:
+                txt = f"{cant} {txt}"
+        imp = art["importe"]
+        if imp is not None and imp > 0:
+            txt = f"{txt} (${imp:,.2f})"
+        partes.append(txt)
+
+    detalle = ", ".join(partes) or (razon_social.strip() if razon_social else "") or "Comprobante de compra"
+    pref = prefijo or ""
+    if pref and not pref.endswith(" "):
+        pref = f"{pref} "
+    return f"{pref}{detalle}".strip()

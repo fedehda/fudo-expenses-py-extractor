@@ -238,8 +238,96 @@ def analizar_correlatividad(
     )
 
 
-def _en_ventana(f: date, hoy: date, max_dias: int) -> bool:
-    return f <= hoy and (hoy - f).days <= max_dias
+def _en_ventana(
+    f: date,
+    hoy: date,
+    max_dias: int,
+    *,
+    exigir_mes_actual: bool = False,
+) -> bool:
+    if f > hoy or (hoy - f).days > max_dias:
+        return False
+    if exigir_mes_actual and (f.year != hoy.year or f.month != hoy.month):
+        return False
+    return True
+
+
+def _dia_en_mes_actual(f: Optional[date], hoy: date) -> Optional[date]:
+    """Reconstruye la fecha manteniendo el día pero forzando año y mes en curso."""
+    if f is None:
+        return None
+    try:
+        return date(hoy.year, hoy.month, f.day)
+    except ValueError:
+        return None
+
+
+def convertir_fecha_mes_en_curso(
+    fecha_origen: Optional[date] = None,
+    *,
+    pistas_archivo: Optional[List[PistaFechaArchivo]] = None,
+    fechas_cubiertas_proveedor: Iterable[date] = (),
+    es_proveedor_recurrente: bool = False,
+    dias_excepcion: Optional[Dict[date, str]] = None,
+    fechas_lote: Iterable[date] = (),
+    fechas_lote_proveedor: Iterable[date] = (),
+    max_dias_atras: int = 7,
+    exigir_mes_actual: bool = True,
+    hoy: Optional[date] = None,
+) -> Tuple[date, str]:
+    """Convierte una fecha ausente o errónea al año y mes en curso dentro de `max_dias_atras` días."""
+    hoy_ref = hoy or date.today()
+    pistas = list(pistas_archivo or [])
+    excepciones = dict(dias_excepcion or {})
+    cub_prov = set(fechas_cubiertas_proveedor)
+    lote_todas = list(fechas_lote)
+    lote_prov = set(fechas_lote_proveedor)
+
+    # 1. Pista fuerte del archivo (EXIF / WhatsApp) dentro de ventana del mes actual
+    for p in pistas:
+        if p.confianza >= 0.80 and p.fecha not in excepciones:
+            if _en_ventana(p.fecha, hoy_ref, max_dias_atras, exigir_mes_actual=exigir_mes_actual):
+                return p.fecha, f"Conversor mes actual ({p.detalle or p.fuente})"
+
+    # 2. Hueco de proveedor recurrente dentro de ventana del mes actual
+    vistas_prov = cub_prov | lote_prov
+    if es_proveedor_recurrente and vistas_prov:
+        inicio_v = hoy_ref - timedelta(days=max_dias_atras)
+        if exigir_mes_actual:
+            inicio_v = max(inicio_v, hoy_ref.replace(day=1))
+        res_prov = analizar_correlatividad(vistas_prov, excepciones, inicio_v, hoy_ref)
+        huecos = [
+            h for h in sorted(res_prov.huecos, reverse=True)
+            if _en_ventana(h, hoy_ref, max_dias_atras, exigir_mes_actual=exigir_mes_actual)
+        ]
+        if huecos:
+            return huecos[0], "Conversor mes actual (hueco de proveedor recurrente)"
+
+    # 3. Día de la fecha leída proyectado al año/mes en curso (si cae en la semana reciente)
+    cand_dia = _dia_en_mes_actual(fecha_origen, hoy_ref)
+    if cand_dia and cand_dia not in excepciones:
+        if _en_ventana(cand_dia, hoy_ref, max_dias_atras, exigir_mes_actual=exigir_mes_actual):
+            return cand_dia, f"Conversor mes actual (día {cand_dia.day:02d} en {hoy_ref.strftime('%m-%Y')})"
+
+    # 4. Fecha predominante del lote dentro de ventana del mes actual
+    validas_lote = [
+        f for f in lote_todas
+        if f not in excepciones and _en_ventana(f, hoy_ref, max_dias_atras, exigir_mes_actual=exigir_mes_actual)
+    ]
+    if validas_lote:
+        f_moda, _ = Counter(validas_lote).most_common(1)[0]
+        return f_moda, "Conversor mes actual (fecha predominante del lote)"
+
+    # 5. Hoy o último día válido dentro de los últimos `max_dias_atras` días sin ser franco
+    for offset in range(max(0, max_dias_atras) + 1):
+        cand = hoy_ref - timedelta(days=offset)
+        if cand in excepciones:
+            continue
+        if _en_ventana(cand, hoy_ref, max_dias_atras, exigir_mes_actual=exigir_mes_actual):
+            etiq = "fecha de hoy" if offset == 0 else f"hace {offset} día(s)"
+            return cand, f"Conversor mes actual ({etiq})"
+
+    return hoy_ref, "Conversor mes actual (respaldo hoy)"
 
 
 def _agregar_candidato(
@@ -267,6 +355,8 @@ def evaluar_fecha_comprobante(
     fechas_lote_proveedor: Iterable[date] = (),
     politica_fecha: Optional[str] = None,
     max_dias: int = 21,
+    max_dias_sin_fecha: int = 7,
+    conversor_mes_actual_sin_fecha: bool = True,
     autocorregir_ddmm: bool = True,
     hoy: Optional[date] = None,
 ) -> ResultadoFecha:
@@ -283,22 +373,35 @@ def evaluar_fecha_comprobante(
     notas_log: List[str] = []
     cands_map: Dict[date, CandidatoFecha] = {}
 
-    def _poblar_candidatos_contexto(excluir_fecha: Optional[date] = None):
+    def _poblar_candidatos_contexto(
+        excluir_fecha: Optional[date] = None,
+        *,
+        ventana_dias: Optional[int] = None,
+        exigir_mes_actual: bool = False,
+    ):
+        v_dias = max_dias if ventana_dias is None else max(0, int(ventana_dias))
         # 1. Pistas fuertes del archivo (EXIF / WhatsApp / nombre)
         for p in pistas:
             if p.fecha == excluir_fecha or p.fecha in excepciones or p.fecha > hoy_ref:
                 continue
-            if p.confianza >= 0.80 and _en_ventana(p.fecha, hoy_ref, max_dias):
+            if p.confianza >= 0.80 and _en_ventana(
+                p.fecha, hoy_ref, v_dias, exigir_mes_actual=exigir_mes_actual
+            ):
                 _agregar_candidato(cands_map, p.fecha, p.fuente, p.detalle or p.fuente, p.confianza)
 
         # 2. Huecos de proveedor recurrente (prioridad muy alta para diarios)
-        ventana_inicio = hoy_ref - timedelta(days=min(max_dias, 14))
+        ventana_inicio = hoy_ref - timedelta(days=min(v_dias, 14))
+        if exigir_mes_actual:
+            ventana_inicio = max(ventana_inicio, hoy_ref.replace(day=1))
         vistas_prov = cub_prov | lote_prov
         if es_proveedor_recurrente and vistas_prov:
             ref_desde = max(ventana_inicio, min(vistas_prov))
             res_prov = analizar_correlatividad(vistas_prov, excepciones, ref_desde, hoy_ref)
             # Priorizar huecos recientes no cubiertos (más cercano hacia atrás sin ser franco)
-            huecos_recientes = sorted(res_prov.huecos, reverse=True)
+            huecos_recientes = [
+                h_dt for h_dt in sorted(res_prov.huecos, reverse=True)
+                if _en_ventana(h_dt, hoy_ref, v_dias, exigir_mes_actual=exigir_mes_actual)
+            ]
             for idx_h, h_dt in enumerate(huecos_recientes[:4]):
                 if h_dt == excluir_fecha:
                     continue
@@ -315,14 +418,18 @@ def evaluar_fecha_comprobante(
         # 3. Huecos globales entre fechas del lote e historial
         vistas_todas = cub_global | set(lote_todas)
         if lote_todas:
-            lote_min = min(f for f in lote_todas if _en_ventana(f, hoy_ref, max_dias)) if any(
-                _en_ventana(f, hoy_ref, max_dias) for f in lote_todas
-            ) else None
+            en_v = [
+                f for f in lote_todas
+                if _en_ventana(f, hoy_ref, v_dias, exigir_mes_actual=exigir_mes_actual)
+            ]
+            lote_min = min(en_v) if en_v else None
             lote_max = max(f for f in lote_todas if f <= hoy_ref) if any(f <= hoy_ref for f in lote_todas) else None
             if lote_min and lote_max and lote_min <= lote_max:
                 res_glob = analizar_correlatividad(vistas_todas, excepciones, lote_min, lote_max)
                 for h_dt in sorted(res_glob.huecos, reverse=True)[:3]:
                     if h_dt == excluir_fecha:
+                        continue
+                    if not _en_ventana(h_dt, hoy_ref, v_dias, exigir_mes_actual=exigir_mes_actual):
                         continue
                     _agregar_candidato(
                         cands_map,
@@ -333,7 +440,12 @@ def evaluar_fecha_comprobante(
                     )
 
         # 4. Fecha más frecuente del lote
-        validas_lote = [f for f in lote_todas if _en_ventana(f, hoy_ref, max_dias) and f not in excepciones and f != excluir_fecha]
+        validas_lote = [
+            f for f in lote_todas
+            if _en_ventana(f, hoy_ref, v_dias, exigir_mes_actual=exigir_mes_actual)
+            and f not in excepciones
+            and f != excluir_fecha
+        ]
         if validas_lote:
             f_moda, _cnt = Counter(validas_lote).most_common(1)[0]
             _agregar_candidato(cands_map, f_moda, "moda_lote", "Fecha predominante del lote actual", 0.58)
@@ -342,7 +454,9 @@ def evaluar_fecha_comprobante(
         for p in pistas:
             if p.fecha == excluir_fecha or p.fecha in excepciones or p.fecha > hoy_ref:
                 continue
-            if p.confianza < 0.80 and _en_ventana(p.fecha, hoy_ref, max_dias):
+            if p.confianza < 0.80 and _en_ventana(
+                p.fecha, hoy_ref, v_dias, exigir_mes_actual=exigir_mes_actual
+            ):
                 _agregar_candidato(cands_map, p.fecha, p.fuente, p.detalle or p.fuente, p.confianza)
 
     def _ordenar_candidatos() -> List[CandidatoFecha]:
@@ -369,6 +483,39 @@ def evaluar_fecha_comprobante(
             alertas=alertas,
             notas_log=notas_log,
             candidatos=[],
+        )
+
+    # ------------------------------------------------------------------ CASO 2A: Regla 'convertir_mes_actual' (ej. Abuelo Francisco)
+    if politica_fecha == "convertir_mes_actual":
+        _poblar_candidatos_contexto(
+            excluir_fecha=fecha_extraida,
+            ventana_dias=max_dias_sin_fecha,
+            exigir_mes_actual=True,
+        )
+        fecha_conv, razon_conv = convertir_fecha_mes_en_curso(
+            fecha_origen=fecha_extraida,
+            pistas_archivo=pistas,
+            fechas_cubiertas_proveedor=cub_prov,
+            es_proveedor_recurrente=es_proveedor_recurrente,
+            dias_excepcion=excepciones,
+            fechas_lote=lote_todas,
+            fechas_lote_proveedor=lote_prov,
+            max_dias_atras=max_dias_sin_fecha,
+            exigir_mes_actual=True,
+            hoy=hoy_ref,
+        )
+        orig_txt = fecha_extraida.strftime("%d-%m-%Y") if fecha_extraida else "sin fecha"
+        notas_log.append(
+            f"Fecha convertida por regla ({orig_txt} -> {fecha_conv.strftime('%d-%m-%Y')}): {razon_conv}"
+        )
+        return ResultadoFecha(
+            fecha_final=fecha_conv,
+            fecha_original=fecha_extraida,
+            origen="convertida_mes_actual",
+            fue_autocorregida=(fecha_extraida != fecha_conv),
+            alertas=[],
+            notas_log=notas_log,
+            candidatos=_ordenar_candidatos(),
         )
 
     # ------------------------------------------------------------------ CASO 2: Regla explícita 'forzar_exif'
@@ -518,12 +665,26 @@ def evaluar_fecha_comprobante(
         )
 
     # ------------------------------------------------------------------ CASO 4: Sin fecha legible
-    _poblar_candidatos_contexto()
+    v_sin_fecha = max_dias_sin_fecha if conversor_mes_actual_sin_fecha else max_dias
+    _poblar_candidatos_contexto(
+        ventana_dias=v_sin_fecha,
+        exigir_mes_actual=conversor_mes_actual_sin_fecha,
+    )
     candidatos = _ordenar_candidatos()
 
     if politica_fecha == "usar_exif_si_falta":
         pista_fuerte = next(
-            (p for p in pistas if p.confianza >= 0.80 and _en_ventana(p.fecha, hoy_ref, max_dias) and p.fecha not in excepciones),
+            (
+                p for p in pistas
+                if p.confianza >= 0.80
+                and _en_ventana(
+                    p.fecha,
+                    hoy_ref,
+                    v_sin_fecha,
+                    exigir_mes_actual=conversor_mes_actual_sin_fecha,
+                )
+                and p.fecha not in excepciones
+            ),
             None,
         )
         if pista_fuerte:
@@ -541,10 +702,33 @@ def evaluar_fecha_comprobante(
                 candidatos=candidatos,
             )
 
-    fecha_sugerida = candidatos[0].fecha if candidatos else hoy_ref
+    if candidatos:
+        fecha_sugerida = candidatos[0].fecha
+        razon_sug = candidatos[0].razon
+    elif conversor_mes_actual_sin_fecha:
+        fecha_sugerida, razon_sug = convertir_fecha_mes_en_curso(
+            fecha_origen=None,
+            pistas_archivo=pistas,
+            fechas_cubiertas_proveedor=cub_prov,
+            es_proveedor_recurrente=es_proveedor_recurrente,
+            dias_excepcion=excepciones,
+            fechas_lote=lote_todas,
+            fechas_lote_proveedor=lote_prov,
+            max_dias_atras=max_dias_sin_fecha,
+            exigir_mes_actual=True,
+            hoy=hoy_ref,
+        )
+    else:
+        fecha_sugerida = hoy_ref
+        razon_sug = ""
+
     if candidatos:
         alertas.append(
-            f"Comprobante sin fecha legible (sugerida {fecha_sugerida.strftime('%d-%m-%Y')}: {candidatos[0].razon})"
+            f"Comprobante sin fecha legible (convertida a {fecha_sugerida.strftime('%d-%m-%Y')}: {razon_sug})"
+        )
+    elif conversor_mes_actual_sin_fecha:
+        alertas.append(
+            f"Comprobante sin fecha legible (convertida a {fecha_sugerida.strftime('%d-%m-%Y')}: {razon_sug})"
         )
     else:
         alertas.append("Comprobante sin fecha legible (confirmar fecha)")

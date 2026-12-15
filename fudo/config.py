@@ -25,7 +25,7 @@ EXTENSIONES_VALIDAS = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".bmp"}
 # Versión del prompt/esquema: invalida la caché de evaluación cuando cambia.
 VERSION_EXTRACCION = "5"
 
-APP_VERSION = "2.3.3"
+APP_VERSION = "2.3.4"
 GITHUB_REPO_DEFAULT = "fedehda/fudo-expenses-py-extractor"
 ASSET_ACTUALIZACION = "FudoExtractor-Windows.zip"
 
@@ -60,6 +60,8 @@ class Config:
     openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 
     max_dias_antiguedad = _int_env("MAX_DIAS_ANTIGUEDAD", 21)
+    max_dias_sin_fecha = _int_env("MAX_DIAS_SIN_FECHA", 7)
+    conversor_mes_actual_sin_fecha = _bool_env("CONVERSOR_MES_ACTUAL_SIN_FECHA", True)
     autocorregir_ddmm = _bool_env("AUTOCORREGIR_DDMM", True)
     duplicado_tol_monto_pct = float(os.getenv("DUPLICADO_TOL_MONTO_PCT", "1.0") or 1.0)
     duplicado_tol_monto_abs = float(os.getenv("DUPLICADO_TOL_MONTO_ABS", "10.0") or 10.0)

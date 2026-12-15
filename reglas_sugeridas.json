@@ -1,0 +1,71 @@
+[
+  {
+    "nombre": "Abuelo Francisco — Convertir fecha al mes en curso (máx. 7 días)",
+    "activa": true,
+    "prioridad": 20,
+    "operador_si": "OR",
+    "condiciones_si": [
+      {
+        "campo": "proveedor",
+        "operador": "contiene",
+        "valor": "abuelo francisco"
+      },
+      {
+        "campo": "razon_social",
+        "operador": "contiene",
+        "valor": "abuelo francisco"
+      },
+      {
+        "campo": "texto_encabezado",
+        "operador": "contiene",
+        "valor": "abuelo francisco"
+      },
+      {
+        "campo": "huella_texto",
+        "operador": "contiene",
+        "valor": "abuelo francisco"
+      }
+    ],
+    "operador_excepto": "OR",
+    "condiciones_excepto": [
+      {
+        "campo": "tiene_qr",
+        "operador": "igual",
+        "valor": "si"
+      }
+    ],
+    "acciones_entonces": [
+      {
+        "tipo": "politica_fecha",
+        "valor": "convertir_mes_actual"
+      }
+    ],
+    "acciones_sino": []
+  },
+  {
+    "nombre": "Cuenta Corriente (Saldos Anteriores) — Medio Cta. Cte. y sin fecha de pago",
+    "activa": true,
+    "prioridad": 40,
+    "operador_si": "AND",
+    "condiciones_si": [
+      {
+        "campo": "es_cuenta_corriente",
+        "operador": "igual",
+        "valor": "si"
+      }
+    ],
+    "operador_excepto": "OR",
+    "condiciones_excepto": [],
+    "acciones_entonces": [
+      {
+        "tipo": "asignar_medio_pago",
+        "valor": "Cta. Cte."
+      },
+      {
+        "tipo": "politica_fecha",
+        "valor": "fecha_pago_vacia"
+      }
+    ],
+    "acciones_sino": []
+  }
+]

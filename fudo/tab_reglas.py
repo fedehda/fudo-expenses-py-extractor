@@ -38,6 +38,8 @@ class TabReglasExcepciones(ttk.Frame):
 
         params = self.memoria.cargar_parametros_operativos(Config)
         self.var_max_dias = tk.IntVar(value=params["max_dias_antiguedad"])
+        self.var_max_dias_sin_fecha = tk.IntVar(value=params.get("max_dias_sin_fecha", 7))
+        self.var_conv_mes_actual = tk.BooleanVar(value=params.get("conversor_mes_actual_sin_fecha", True))
         self.var_autocorregir = tk.BooleanVar(value=params["autocorregir_ddmm"])
         self.var_dup_pct = tk.DoubleVar(value=params["duplicado_tol_monto_pct"])
         self.var_dup_abs = tk.DoubleVar(value=params["duplicado_tol_monto_abs"])
@@ -46,23 +48,32 @@ class TabReglasExcepciones(ttk.Frame):
         ttk.Label(cfg_f, text="Ventana normal máx. (días):").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=3)
         ttk.Spinbox(cfg_f, from_=1, to=365, textvariable=self.var_max_dias, width=6).grid(row=0, column=1, sticky="w", padx=4)
 
+        ttk.Label(cfg_f, text="Máx. días atrás (sin fecha):").grid(row=0, column=2, sticky="w", padx=(12, 4), pady=3)
+        ttk.Spinbox(cfg_f, from_=0, to=31, textvariable=self.var_max_dias_sin_fecha, width=5).grid(row=0, column=3, sticky="w", padx=4)
+
         ttk.Checkbutton(
             cfg_f,
-            text="Autocorregir DD/MM ↔ MM/DD si encaja en la ventana",
+            text="Autocorregir DD/MM ↔ MM/DD",
             variable=self.var_autocorregir,
-        ).grid(row=0, column=2, columnspan=3, sticky="w", padx=12)
+        ).grid(row=0, column=4, columnspan=2, sticky="w", padx=10)
 
-        ttk.Label(cfg_f, text="Duplicado probable — Tol. monto (%):").grid(row=1, column=0, sticky="w", pady=3)
-        ttk.Spinbox(cfg_f, from_=0.0, to=25.0, increment=0.5, textvariable=self.var_dup_pct, width=6).grid(row=1, column=1, sticky="w", padx=4)
+        ttk.Checkbutton(
+            cfg_f,
+            text="Conversor automático a año y mes en curso cuando falte fecha (máx. 1 semana)",
+            variable=self.var_conv_mes_actual,
+        ).grid(row=1, column=0, columnspan=6, sticky="w", pady=2)
 
-        ttk.Label(cfg_f, text="Tol. mínima ($):").grid(row=1, column=2, sticky="w", padx=(12, 4))
-        ttk.Spinbox(cfg_f, from_=0.0, to=5000.0, increment=5.0, textvariable=self.var_dup_abs, width=8).grid(row=1, column=3, sticky="w", padx=4)
+        ttk.Label(cfg_f, text="Duplicado probable — Tol. monto (%):").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Spinbox(cfg_f, from_=0.0, to=25.0, increment=0.5, textvariable=self.var_dup_pct, width=6).grid(row=2, column=1, sticky="w", padx=4)
 
-        ttk.Label(cfg_f, text="Ventana (± días):").grid(row=1, column=4, sticky="w", padx=(12, 4))
-        ttk.Spinbox(cfg_f, from_=0, to=7, textvariable=self.var_dup_dias, width=5).grid(row=1, column=5, sticky="w", padx=4)
+        ttk.Label(cfg_f, text="Tol. mínima ($):").grid(row=2, column=2, sticky="w", padx=(12, 4))
+        ttk.Spinbox(cfg_f, from_=0.0, to=5000.0, increment=5.0, textvariable=self.var_dup_abs, width=8).grid(row=2, column=3, sticky="w", padx=4)
+
+        ttk.Label(cfg_f, text="Ventana (± días):").grid(row=2, column=4, sticky="w", padx=(12, 4))
+        ttk.Spinbox(cfg_f, from_=0, to=7, textvariable=self.var_dup_dias, width=5).grid(row=2, column=5, sticky="w", padx=4)
 
         ttk.Button(cfg_f, text="💾 Guardar Parámetros", style="Primary.TButton", command=self._guardar_params).grid(
-            row=0, column=6, rowspan=2, padx=10, sticky="e"
+            row=0, column=6, rowspan=3, padx=10, sticky="e"
         )
         cfg_f.columnconfigure(6, weight=1)
 
@@ -108,6 +119,11 @@ class TabReglasExcepciones(ttk.Frame):
 
     def _guardar_params(self):
         self.memoria.guardar_config_app("max_dias_antiguedad", self.var_max_dias.get())
+        self.memoria.guardar_config_app("max_dias_sin_fecha", self.var_max_dias_sin_fecha.get())
+        self.memoria.guardar_config_app(
+            "conversor_mes_actual_sin_fecha",
+            "1" if self.var_conv_mes_actual.get() else "0",
+        )
         self.memoria.guardar_config_app("autocorregir_ddmm", "1" if self.var_autocorregir.get() else "0")
         self.memoria.guardar_config_app("duplicado_tol_monto_pct", self.var_dup_pct.get())
         self.memoria.guardar_config_app("duplicado_tol_monto_abs", self.var_dup_abs.get())

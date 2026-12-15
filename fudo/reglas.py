@@ -67,6 +67,7 @@ ACCIONES_CATALOGO: List[Tuple[str, str]] = [
 ]
 
 POLITICAS_FECHA: List[Tuple[str, str]] = [
+    ("convertir_mes_actual", "Convertir siempre a año y mes en curso (máx. 7 días, ignora fecha impresa)"),
     ("usar_exif_si_falta", "Usar fecha de foto/EXIF si falta fecha"),
     ("forzar_exif", "Forzar fecha de foto/EXIF siempre"),
     ("ignorar_antiguedad", "Ignorar alerta de antigüedad de días"),

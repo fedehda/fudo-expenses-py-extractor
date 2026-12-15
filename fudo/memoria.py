@@ -13,6 +13,7 @@ from .precios import (
     ResumenProducto,
     calcular_resumen_producto,
     inferir_precio_unitario,
+    normalizar_dict_articulo,
     normalizar_producto,
 )
 from .validaciones import (
@@ -414,6 +415,57 @@ class Memoria:
             return c.execute("SELECT 1 FROM pendientes WHERE hash = ?", (h,)).fetchone() is not None
 
     # ------------------------------------------------------------------ articulos y precios
+    def _insertar_articulos_en_cursor(
+        self,
+        c,
+        *,
+        comprobante_hash: str,
+        fecha: str,
+        proveedor_id: Optional[int],
+        proveedor_nombre: str,
+        articulos: List[Any],
+        tipo_comprobante: Optional[str] = None,
+        numero_comprobante: Optional[str] = None,
+        archivo: Optional[str] = None,
+    ) -> int:
+        fecha_fudo = formatear_fecha_fudo(fecha) if fecha else ""
+        fecha_iso = formatear_fecha_iso(fecha_fudo or fecha)
+        guardados = 0
+        ahora = datetime.now().isoformat(timespec="seconds")
+        for raw in articulos:
+            art = normalizar_dict_articulo(raw)
+            desc = art["descripcion"]
+            if not desc:
+                continue
+            prod_norm_raw = normalizar_producto(desc)
+            alias_row = c.execute(
+                "SELECT nombre_canonico FROM productos_alias WHERE producto_normalizado = ?",
+                (prod_norm_raw,),
+            ).fetchone()
+            prod_norm = normalizar_producto(alias_row["nombre_canonico"]) if alias_row else prod_norm_raw
+            p_unit_final = inferir_precio_unitario(
+                art["importe"], art["cantidad_numerica"], art["precio_unitario"]
+            )
+            imp_trib_val = round(float(art["impuestos"] or 0.0), 2)
+
+            c.execute("""
+                INSERT INTO articulos_historico (
+                    comprobante_hash, fecha, fecha_iso, proveedor_id, proveedor_nombre,
+                    producto_original, producto_normalizado, cantidad_texto,
+                    cantidad_numerica, unidad_medida, precio_unitario,
+                    importe_total, impuestos, tipo_comprobante, numero_comprobante,
+                    archivo, creado
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                comprobante_hash, fecha_fudo or fecha, fecha_iso, proveedor_id,
+                proveedor_nombre or "Sin identificar",
+                desc, prod_norm, art["cantidad"], art["cantidad_numerica"], art["unidad_medida"],
+                p_unit_final, art["importe"], imp_trib_val, tipo_comprobante, numero_comprobante,
+                archivo, ahora
+            ))
+            guardados += 1
+        return guardados
+
     def guardar_articulos(self, *, comprobante_hash: str, fecha: str, proveedor_id: Optional[int],
                           proveedor_nombre: str, articulos: List[Any],
                           tipo_comprobante: Optional[str] = None,
@@ -421,56 +473,137 @@ class Memoria:
                           archivo: Optional[str] = None) -> int:
         if not articulos or not comprobante_hash:
             return 0
-        fecha_iso = formatear_fecha_iso(fecha)
         with self._conn() as c:
             c.execute("DELETE FROM articulos_historico WHERE comprobante_hash = ?", (comprobante_hash,))
-            guardados = 0
-            ahora = datetime.now().isoformat(timespec="seconds")
-            for art in articulos:
-                if isinstance(art, dict):
-                    desc = art.get("descripcion", "") or ""
-                    cant_txt = art.get("cantidad")
-                    cant_num = art.get("cantidad_numerica")
-                    unidad = art.get("unidad_medida")
-                    p_unit = art.get("precio_unitario")
-                    imp = art.get("importe")
-                    imp_trib = art.get("impuestos")
+            return self._insertar_articulos_en_cursor(
+                c,
+                comprobante_hash=comprobante_hash,
+                fecha=fecha,
+                proveedor_id=proveedor_id,
+                proveedor_nombre=proveedor_nombre,
+                articulos=articulos,
+                tipo_comprobante=tipo_comprobante,
+                numero_comprobante=numero_comprobante,
+                archivo=archivo,
+            )
+
+    def listar_articulos_comprobante(
+        self,
+        comprobante_hash: str,
+        *,
+        numero_comprobante: Optional[str] = None,
+        archivo: Optional[str] = None,
+        proveedor_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Lista los artículos asociados a un comprobante por hash, con fallback acotado."""
+        def _row_to_dict(r) -> Dict[str, Any]:
+            keys = r.keys()
+            return {
+                "id": r["id"],
+                "descripcion": r["producto_original"] or "",
+                "cantidad": r["cantidad_texto"],
+                "cantidad_numerica": r["cantidad_numerica"],
+                "unidad_medida": r["unidad_medida"],
+                "precio_unitario": r["precio_unitario"],
+                "importe": r["importe_total"],
+                "impuestos": round(float(r["impuestos"] or 0.0), 2) if "impuestos" in keys else 0.0,
+            }
+
+        with self._conn() as c:
+            if comprobante_hash and str(comprobante_hash).strip():
+                rows = c.execute(
+                    "SELECT * FROM articulos_historico WHERE comprobante_hash = ? ORDER BY id ASC",
+                    (str(comprobante_hash).strip(),),
+                ).fetchall()
+                if rows:
+                    return [_row_to_dict(r) for r in rows]
+
+            arch_clean = str(archivo).strip() if archivo and str(archivo).strip() else ""
+            nro_clean = str(numero_comprobante).strip() if numero_comprobante and str(numero_comprobante).strip() else ""
+
+            if arch_clean and nro_clean:
+                rows = c.execute(
+                    "SELECT * FROM articulos_historico WHERE archivo = ? AND numero_comprobante = ? ORDER BY id ASC",
+                    (arch_clean, nro_clean),
+                ).fetchall()
+                if rows:
+                    return [_row_to_dict(r) for r in rows]
+
+            if arch_clean:
+                rows = c.execute(
+                    "SELECT * FROM articulos_historico WHERE archivo = ? ORDER BY id ASC",
+                    (arch_clean,),
+                ).fetchall()
+                if rows:
+                    return [_row_to_dict(r) for r in rows]
+
+            if nro_clean:
+                if proveedor_id is not None:
+                    rows = c.execute(
+                        "SELECT * FROM articulos_historico WHERE numero_comprobante = ? AND proveedor_id = ? ORDER BY id ASC",
+                        (nro_clean, proveedor_id),
+                    ).fetchall()
                 else:
-                    desc = getattr(art, "descripcion", "") or ""
-                    cant_txt = getattr(art, "cantidad", None)
-                    cant_num = getattr(art, "cantidad_numerica", None)
-                    unidad = getattr(art, "unidad_medida", None)
-                    p_unit = getattr(art, "precio_unitario", None)
-                    imp = getattr(art, "importe", None)
-                    imp_trib = getattr(art, "impuestos", None)
+                    rows = c.execute(
+                        "SELECT * FROM articulos_historico WHERE numero_comprobante = ? ORDER BY id ASC",
+                        (nro_clean,),
+                    ).fetchall()
+                if rows:
+                    return [_row_to_dict(r) for r in rows]
 
-                if not desc.strip():
-                    continue
-                prod_norm_raw = normalizar_producto(desc)
-                alias_row = c.execute(
-                    "SELECT nombre_canonico FROM productos_alias WHERE producto_normalizado = ?",
-                    (prod_norm_raw,),
-                ).fetchone()
-                prod_norm = normalizar_producto(alias_row["nombre_canonico"]) if alias_row else prod_norm_raw
-                p_unit_final = inferir_precio_unitario(imp, cant_num, p_unit)
-                imp_trib_val = round(float(imp_trib or 0.0), 2)
+            return []
 
-                c.execute("""
-                    INSERT INTO articulos_historico (
-                        comprobante_hash, fecha, fecha_iso, proveedor_id, proveedor_nombre,
-                        producto_original, producto_normalizado, cantidad_texto,
-                        cantidad_numerica, unidad_medida, precio_unitario,
-                        importe_total, impuestos, tipo_comprobante, numero_comprobante,
-                        archivo, creado
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    comprobante_hash, fecha, fecha_iso, proveedor_id, proveedor_nombre or "Sin identificar",
-                    desc.strip(), prod_norm, cant_txt, cant_num, unidad,
-                    p_unit_final, imp, imp_trib_val, tipo_comprobante, numero_comprobante,
-                    archivo, ahora
-                ))
-                guardados += 1
-            return guardados
+    def reemplazar_articulos_de_comprobante(
+        self,
+        comprobante_hash: str,
+        *,
+        fecha: str,
+        proveedor_id: Optional[int],
+        proveedor_nombre: str,
+        articulos: List[Any],
+        tipo_comprobante: Optional[str] = None,
+        numero_comprobante: Optional[str] = None,
+        archivo: Optional[str] = None,
+    ) -> int:
+        """Reemplaza todos los artículos de un comprobante, borrando los previos aunque la lista quede vacía."""
+        h = str(comprobante_hash or "").strip()
+        if not h:
+            return 0
+        arch_clean = str(archivo).strip() if archivo and str(archivo).strip() else ""
+        nro_clean = str(numero_comprobante).strip() if numero_comprobante and str(numero_comprobante).strip() else ""
+
+        with self._conn() as c:
+            c.execute("DELETE FROM articulos_historico WHERE comprobante_hash = ?", (h,))
+            # Normalizar también posibles filas huérfanas previas vinculadas desde Excel/edición manual
+            if arch_clean:
+                c.execute(
+                    """DELETE FROM articulos_historico
+                       WHERE archivo = ?
+                         AND (comprobante_hash LIKE 'excel_%' OR comprobante_hash LIKE 'manual_%')""",
+                    (arch_clean,),
+                )
+            elif nro_clean:
+                c.execute(
+                    """DELETE FROM articulos_historico
+                       WHERE numero_comprobante = ?
+                         AND (proveedor_id = ? OR ? IS NULL)
+                         AND (comprobante_hash LIKE 'excel_%' OR comprobante_hash LIKE 'manual_%')""",
+                    (nro_clean, proveedor_id, proveedor_id),
+                )
+
+            if not articulos:
+                return 0
+            return self._insertar_articulos_en_cursor(
+                c,
+                comprobante_hash=h,
+                fecha=fecha,
+                proveedor_id=proveedor_id,
+                proveedor_nombre=proveedor_nombre,
+                articulos=articulos,
+                tipo_comprobante=tipo_comprobante,
+                numero_comprobante=numero_comprobante,
+                archivo=archivo,
+            )
 
     def actualizar_proveedor_en_articulos(self, *,
                                           archivo: Optional[str] = None,
@@ -850,9 +983,10 @@ class Memoria:
                     fecha_iso = COALESCE(?, fecha_iso),
                     proveedor_id = COALESCE(?, proveedor_id),
                     proveedor_nombre = COALESCE(?, proveedor_nombre),
-                    tipo_comprobante = COALESCE(?, tipo_comprobante)
+                    tipo_comprobante = COALESCE(?, tipo_comprobante),
+                    numero_comprobante = COALESCE(?, numero_comprobante)
                 WHERE comprobante_hash = ?
-            """, (nuevo_fecha, nuevo_fecha_iso, nuevo_prov_id, nuevo_prov_nom, nuevo_tipo, h))
+            """, (nuevo_fecha, nuevo_fecha_iso, nuevo_prov_id, nuevo_prov_nom, nuevo_tipo, nuevo_nro, h))
             return True
 
     def eliminar_comprobante(self, h: str) -> bool:
@@ -1133,6 +1267,11 @@ class Memoria:
 
         return {
             "max_dias_antiguedad": _get_int("max_dias_antiguedad", cfg.max_dias_antiguedad),
+            "max_dias_sin_fecha": _get_int("max_dias_sin_fecha", getattr(cfg, "max_dias_sin_fecha", 7)),
+            "conversor_mes_actual_sin_fecha": _get_bool(
+                "conversor_mes_actual_sin_fecha",
+                getattr(cfg, "conversor_mes_actual_sin_fecha", True),
+            ),
             "autocorregir_ddmm": _get_bool("autocorregir_ddmm", cfg.autocorregir_ddmm),
             "duplicado_tol_monto_pct": _get_float("duplicado_tol_monto_pct", cfg.duplicado_tol_monto_pct),
             "duplicado_tol_monto_abs": _get_float("duplicado_tol_monto_abs", cfg.duplicado_tol_monto_abs),

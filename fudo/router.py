@@ -12,7 +12,7 @@ from .catalogo import CatalogoFudo
 from .config import Config
 from .duplicados import InfoDuplicado, verificar_duplicado_en_lote_exacto, verificar_duplicado_probable
 from .escala_precios import SugerenciaEscala, reconciliar_escala_comprobante
-from .esquema import ExtraccionComprobante, TipoDocumento
+from .esquema import Articulo, ExtraccionComprobante, TipoDocumento
 from .extractores import IANoDisponible, MotorIA, construir_prompt
 from .fechas import (
     CandidatoFecha,
@@ -26,7 +26,11 @@ from .huella import Candidato, rankear, senales_de
 from .imagen import abrir_imagen, hash_archivo, optimizar_para_ia
 from .memoria import Memoria
 from .ocr_offline import extraer_con_ocr_offline
-from .precios import extraer_articulos_de_comentario
+from .precios import (
+    extraer_articulos_de_comentario,
+    formatear_comentario_desde_articulos,
+    normalizar_dict_articulo,
+)
 from .qr_arca import DatosQR, leer_qr_arca
 from .reglas import (
     ReglaNegocio,
@@ -554,16 +558,6 @@ class RouterTickets:
             medio_pago_final = "Efectivo"
 
         # Comentario base
-        partes_articulos = []
-        for art in extraccion.articulos:
-            txt = art.descripcion.strip()
-            if art.cantidad:
-                txt = f"{art.cantidad} {txt}"
-            if art.importe:
-                txt = f"{txt} (${art.importe:,.2f})"
-            partes_articulos.append(txt)
-
-        detalle_str = ", ".join(partes_articulos) or extraccion.razon_social or "Comprobante de compra"
         prefijo_comentario = ""
         if estrategia_usada == "OCR_OFFLINE":
             prefijo_comentario = "[REVISAR - OCR LOCAL] "
@@ -571,7 +565,11 @@ class RouterTickets:
             prefijo_comentario = "[FALLBACK OPENAI] "
         elif "Huella" in motivo_proveedor:
             prefijo_comentario = f"[{motivo_proveedor}] "
-        comentario_final = f"{prefijo_comentario}{detalle_str}"
+        comentario_final = formatear_comentario_desde_articulos(
+            extraccion.articulos,
+            razon_social=extraccion.razon_social,
+            prefijo=prefijo_comentario,
+        )
 
         # 4.5 Reglas Fase B (pasada 1: políticas de fecha / descarte / overrides previos)
         ctx_regla_b1 = contexto_desde_extraccion(
@@ -598,13 +596,16 @@ class RouterTickets:
                 reglas_aplicadas=reglas_aplicadas + res_reg_b1.reglas_aplicadas,
             )
 
-        politica_fecha = next(iter(res_reg_b1.politicas_fecha), None)
-        if "forzar_exif" in res_reg_b1.politicas_fecha:
+        if "convertir_mes_actual" in res_reg_b1.politicas_fecha:
+            politica_fecha = "convertir_mes_actual"
+        elif "forzar_exif" in res_reg_b1.politicas_fecha:
             politica_fecha = "forzar_exif"
         elif "usar_exif_si_falta" in res_reg_b1.politicas_fecha:
             politica_fecha = "usar_exif_si_falta"
         elif "ignorar_antiguedad" in res_reg_b1.politicas_fecha:
             politica_fecha = "ignorar_antiguedad"
+        else:
+            politica_fecha = next(iter(res_reg_b1.politicas_fecha), None)
 
         # 5. Validaciones determinísticas
         alertas: List[str] = []
@@ -619,6 +620,15 @@ class RouterTickets:
         # B) Fecha + Correlatividad histórica y del lote
         fecha_raw_obj = parsear_fecha(extraccion.fecha_emision)
         max_dias = int(params.get("max_dias_antiguedad", self.cfg.max_dias_antiguedad))
+        max_dias_sin_fecha = int(
+            params.get("max_dias_sin_fecha", getattr(self.cfg, "max_dias_sin_fecha", 7))
+        )
+        conversor_mes_actual_sin_fecha = bool(
+            params.get(
+                "conversor_mes_actual_sin_fecha",
+                getattr(self.cfg, "conversor_mes_actual_sin_fecha", True),
+            )
+        )
         autocorregir_ddmm = bool(params.get("autocorregir_ddmm", self.cfg.autocorregir_ddmm))
 
         hoy_ref = date.today()
@@ -647,6 +657,8 @@ class RouterTickets:
             fechas_lote_proveedor=ctx_lote.fechas_lote_de_proveedor(proveedor_id_asoc, proveedor_final),
             politica_fecha=politica_fecha,
             max_dias=max_dias,
+            max_dias_sin_fecha=max_dias_sin_fecha,
+            conversor_mes_actual_sin_fecha=conversor_mes_actual_sin_fecha,
             autocorregir_ddmm=autocorregir_ddmm,
             hoy=hoy_ref,
         )
@@ -941,14 +953,25 @@ class RouterTickets:
 
         res.proveedor_id_asociado = prov_id_asoc
 
-        arts_a_guardar = articulos_override if articulos_override is not None else (ext.articulos if ext else [])
-        if arts_a_guardar:
+        prov_nom_art = proveedor_final or (ext.razon_social if ext else None) or "Sin identificar"
+        if articulos_override is not None:
+            self.memoria.reemplazar_articulos_de_comprobante(
+                res.hash_sha256,
+                fecha=fecha_str,
+                proveedor_id=prov_id_asoc,
+                proveedor_nombre=prov_nom_art,
+                articulos=articulos_override,
+                tipo_comprobante=tipo_comp,
+                numero_comprobante=num_comp,
+                archivo=res.archivo.name,
+            )
+        elif ext and ext.articulos:
             self.memoria.guardar_articulos(
                 comprobante_hash=res.hash_sha256,
                 fecha=fecha_str,
                 proveedor_id=prov_id_asoc,
-                proveedor_nombre=proveedor_final or (ext.razon_social if ext else None) or "Sin identificar",
-                articulos=arts_a_guardar,
+                proveedor_nombre=prov_nom_art,
+                articulos=ext.articulos,
                 tipo_comprobante=tipo_comp,
                 numero_comprobante=num_comp,
                 archivo=res.archivo.name,
@@ -1093,7 +1116,27 @@ class RouterTickets:
             })
 
         articulos_override: Optional[List[Any]] = None
-        if comentario_nuevo != comentario_anterior:
+        if "articulos" in correcciones and isinstance(correcciones["articulos"], list):
+            arts_norm: List[Articulo] = []
+            for raw_art in correcciones["articulos"]:
+                d = normalizar_dict_articulo(raw_art)
+                if not d["descripcion"]:
+                    continue
+                arts_norm.append(
+                    Articulo(
+                        descripcion=d["descripcion"],
+                        cantidad=d["cantidad"],
+                        cantidad_numerica=d["cantidad_numerica"],
+                        unidad_medida=d["unidad_medida"],
+                        precio_unitario=d["precio_unitario"],
+                        importe=d["importe"],
+                        impuestos=d["impuestos"] or 0.0,
+                    )
+                )
+            articulos_override = arts_norm
+            if res.extraccion is not None:
+                res.extraccion.articulos = list(arts_norm)
+        elif comentario_nuevo != comentario_anterior:
             articulos_override = (
                 extraer_articulos_de_comentario(comentario_nuevo, monto_total=monto_float)
                 if comentario_nuevo
