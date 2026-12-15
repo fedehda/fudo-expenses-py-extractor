@@ -30,7 +30,9 @@ from .precios import (
 )
 from .imagen import generar_nombre_estandarizado
 from .popup_revision import DecisionRevision, mostrar_dialogo_revision
-from .router import RouterTickets
+from .router import RouterTickets, crear_contexto_lote, resumen_correlatividad_lote
+from .tab_historial import DialogoFrancosRapidos, TabHistorialCalendario
+from .tab_reglas import TabReglasExcepciones
 
 
 class FudoExtractorGUI:
@@ -112,6 +114,18 @@ class FudoExtractorGUI:
 
         # Crear contenedores de pestañas
         self.tab_procesar = ttk.Frame(self.notebook)
+        self.tab_historial = TabHistorialCalendario(
+            self.notebook,
+            memoria=self.memoria,
+            catalogo=self.catalogo,
+            base_dir=self.base_dir,
+            on_historial_cambiado=self._cargar_datos_precios,
+        )
+        self.tab_reglas = TabReglasExcepciones(
+            self.notebook,
+            memoria=self.memoria,
+            catalogo=self.catalogo,
+        )
         self.tab_entrenamiento = ttk.Frame(self.notebook)
         self.tab_precios = ttk.Frame(self.notebook)
         self.tab_alertas = ttk.Frame(self.notebook)
@@ -119,6 +133,8 @@ class FudoExtractorGUI:
         self.tab_herramientas = ttk.Frame(self.notebook)
 
         self.notebook.add(self.tab_procesar, text="📥 Procesar Comprobantes")
+        self.notebook.add(self.tab_historial, text="📅 Historial y Calendario")
+        self.notebook.add(self.tab_reglas, text="⚙️ Reglas y Excepciones")
         self.notebook.add(self.tab_entrenamiento, text="🎯 Entrenamiento de Proveedores")
         self.notebook.add(self.tab_precios, text="📊 Histórico de Precios")
         self.notebook.add(self.tab_alertas, text="🚨 Alertas de Aumento")
@@ -207,6 +223,14 @@ class FudoExtractorGUI:
         )
         chk_popup.grid(row=4, column=1, sticky="w", pady=(2, 4))
 
+        btn_francos = ttk.Button(
+            opts_frame,
+            text="📅 Marcar francos recientes...",
+            style="Action.TButton",
+            command=self._abrir_francos_rapidos,
+        )
+        btn_francos.grid(row=4, column=2, padx=4, pady=(2, 4), sticky="ew")
+
         opts_frame.columnconfigure(1, weight=1)
 
         # Botonera de Acción
@@ -244,6 +268,14 @@ class FudoExtractorGUI:
         self.txt_log.tag_config("dim", foreground="#95A5A6")
         self._log("FudoExtractor listo para procesar comprobantes.\n", "info")
 
+    def _abrir_francos_rapidos(self):
+        dlg = DialogoFrancosRapidos(
+            self.root,
+            self.memoria,
+            on_guardado=lambda: self.tab_historial.refrescar() if hasattr(self, "tab_historial") else None,
+        )
+        self.root.wait_window(dlg)
+
     def _examinar_dir_in(self):
         d = filedialog.askdirectory(initialdir=self.var_dir_in.get(), title="Seleccionar Carpeta de Tickets")
         if d:
@@ -274,9 +306,22 @@ class FudoExtractorGUI:
         self.hilo_proceso = threading.Thread(target=self._worker_procesar, daemon=True)
         self.hilo_proceso.start()
 
-    def _pedir_revision_desde_hilo(self, res, arch: Path, idx: int, total: int) -> DecisionRevision:
+    def _pedir_revision_desde_hilo(
+        self,
+        res,
+        arch: Path,
+        idx: int,
+        total: int,
+        contexto_lote=None,
+    ) -> DecisionRevision:
         evento = threading.Event()
         contenedor: Dict[str, Any] = {}
+
+        def _recargar_reglas_lote():
+            if contexto_lote is not None:
+                contexto_lote.recargar_reglas(self.memoria)
+            if hasattr(self, "tab_reglas"):
+                self.tab_reglas.refrescar()
 
         def _abrir():
             try:
@@ -290,6 +335,7 @@ class FudoExtractorGUI:
                     total_lote=total,
                     catalogo=self.catalogo,
                     memoria=self.memoria,
+                    on_regla_creada=_recargar_reglas_lote,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._log(f"    [!] Error al abrir diálogo de revisión: {exc}\n", "error")
@@ -329,6 +375,7 @@ class FudoExtractorGUI:
             return
 
         router = RouterTickets(catalogo=self.catalogo, memoria=self.memoria, motor_ia=self.motor_ia)
+        contexto_lote = crear_contexto_lote(self.memoria, archivos=archivos, cfg=Config)
         lote_id = f"gui_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
         filas_gastos = []
@@ -345,34 +392,39 @@ class FudoExtractorGUI:
                 lote_id=lote_id,
                 proveedor_fijado=proveedor_fijado,
                 deferir_si_revisar=preguntar_dudas,
+                contexto_lote=contexto_lote,
             )
 
             corregido_manual = False
             if res.estado == "REVISAR" and preguntar_dudas:
-                decision = self._pedir_revision_desde_hilo(res, arch, idx, len(archivos))
+                decision = self._pedir_revision_desde_hilo(
+                    res, arch, idx, len(archivos), contexto_lote=contexto_lote
+                )
                 if decision.accion == "confirmar":
                     res = router.aplicar_correccion_y_persistir(
                         res,
                         decision.correcciones,
                         lote_id=lote_id,
                         recordar_en_memoria=decision.recordar_en_memoria,
+                        contexto_lote=contexto_lote,
                     )
                     corregido_manual = True
                 elif decision.accion == "omitir_todo":
                     preguntar_dudas = False
-                    router.persistir_borrador(res, lote_id=lote_id)
+                    router.persistir_borrador(res, lote_id=lote_id, contexto_lote=contexto_lote)
                     self.root.after(0, self._log, " [Omitir resto activado] ", "info")
                 elif decision.accion == "descartar":
                     res.estado = "DESCARTADO"
                 else:
-                    router.persistir_borrador(res, lote_id=lote_id)
+                    router.persistir_borrador(res, lote_id=lote_id, contexto_lote=contexto_lote)
 
             if res.estado == "DUPLICADO":
                 tag = "dim"
                 detalle = f" -> [DUPLICADO] {res.motivos[0] if res.motivos else ''}\n"
             elif res.estado == "DESCARTADO":
                 tag = "dim"
-                detalle = " -> [DESCARTADO] Omitido por el usuario (no incluido en Excel ni memoria)\n"
+                razon_desc = res.motivos[0] if res.motivos else "Omitido por el usuario/regla"
+                detalle = f" -> [DESCARTADO] {razon_desc}\n"
             elif res.estado == "OK":
                 tag = "ok"
                 prov = res.fila_gastos.get("proveedor", "") if res.fila_gastos else ""
@@ -403,6 +455,9 @@ class FudoExtractorGUI:
                 detalle = f" -> [{res.estado}] {'; '.join(res.motivos)}\n"
 
             self.root.after(0, self._log, detalle, tag)
+            if res.notas_automatizacion:
+                for nota in res.notas_automatizacion:
+                    self.root.after(0, self._log, f"      ↳ Auto: {nota}\n", "info")
 
             # Archivar si corresponde
             if archivar and res.estado in ("OK", "REVISAR", "DUPLICADO"):
@@ -441,6 +496,22 @@ class FudoExtractorGUI:
             msg_fin = f"\n[OK] Excel generado con éxito:\n     {ruta_excel_salida}\n"
             self.root.after(0, self._log, msg_fin, "ok")
 
+        res_corr, huecos_rec = resumen_correlatividad_lote(self.memoria, contexto_lote)
+        if res_corr:
+            msg_corr = (
+                f"[*] Correlatividad ({res_corr.desde.strftime('%d-%m')} al {res_corr.hasta.strftime('%d-%m')}): "
+                f"{len(res_corr.dias_cubiertos)} cubiertos | "
+                f"{len(res_corr.dias_excepcion)} francos | "
+                f"{len(res_corr.huecos)} huecos ({res_corr.cobertura_pct:.0f}%)\n"
+            )
+            self.root.after(0, self._log, msg_corr, "info")
+            if res_corr.huecos:
+                huecos_txt = ", ".join(h.strftime("%d-%m-%Y") for h in res_corr.huecos)
+                self.root.after(0, self._log, f"    Huecos globales sin cubrir: {huecos_txt}\n", "revisar")
+        for p_nom, h_dias in huecos_rec:
+            h_txt = ", ".join(d.strftime("%d-%m-%Y") for d in h_dias)
+            self.root.after(0, self._log, f"    [!] Proveedor diario '{p_nom}' sin ticket en: {h_txt}\n", "revisar")
+
         self.root.after(0, self._finalizar_proceso, ruta_excel_salida)
 
     def _finalizar_proceso(self, ruta_excel: Optional[Path]):
@@ -458,6 +529,10 @@ class FudoExtractorGUI:
             self.combo_lote_prov["values"] = provs_lote
         if hasattr(self, "_cargar_proveedores_entrenamiento"):
             self._cargar_proveedores_entrenamiento()
+        if hasattr(self, "tab_historial"):
+            self.tab_historial.refrescar()
+        if hasattr(self, "tab_reglas"):
+            self.tab_reglas.refrescar()
         if hasattr(self, "combo_ficha_prov"):
             self.combo_ficha_prov["values"] = self.memoria.listar_proveedores_con_articulos()
 
@@ -506,6 +581,18 @@ class FudoExtractorGUI:
         btn_nuevo_p = ttk.Button(top_frame, text="➕ Cargar / Refrescar", style="Action.TButton",
                                  command=self._cargar_proveedores_entrenamiento)
         btn_nuevo_p.grid(row=0, column=2, padx=4, pady=4, sticky="w")
+
+        lbl_frec = ttk.Label(top_frame, text="Frecuencia:")
+        lbl_frec.grid(row=0, column=3, sticky="w", pady=4)
+        self.var_entrenar_frec = tk.StringVar(value="ninguna")
+        self.combo_entrenar_frec = ttk.Combobox(
+            top_frame,
+            textvariable=self.var_entrenar_frec,
+            values=["ninguna", "diario", "semanal", "quincenal", "mensual"],
+            state="readonly",
+            width=14,
+        )
+        self.combo_entrenar_frec.grid(row=0, column=4, padx=6, pady=4, sticky="w")
 
         # Fila 1: Datos contables automáticos vinculados (CUIT, Categoría, Caja, Medio Pago)
         lbl_cuit = ttk.Label(top_frame, text="CUIT:")
@@ -660,12 +747,14 @@ class FudoExtractorGUI:
             self.var_entrenar_cat.set(prov_data.get("categoria_habitual") or "")
             self.var_entrenar_caja.set(prov_data.get("caja_habitual") or "Principal")
             self.var_entrenar_mp.set(prov_data.get("medio_pago_habitual") or "")
+            self.var_entrenar_frec.set(prov_data.get("frecuencia_esperada") or "ninguna")
             pid = prov_data["id"]
         else:
             self.var_entrenar_cuit.set("")
             self.var_entrenar_cat.set("Compras y proveedores")
             self.var_entrenar_caja.set("Principal")
             self.var_entrenar_mp.set("Transferencia")
+            self.var_entrenar_frec.set("ninguna")
             pid = None
 
         self._cargar_senales_proveedor(pid)
@@ -691,6 +780,7 @@ class FudoExtractorGUI:
         cat_val = self.var_entrenar_cat.get().strip() or None
         caja_val = self.var_entrenar_caja.get().strip() or None
         mp_val = self.var_entrenar_mp.get().strip() or None
+        frec_val = self.var_entrenar_frec.get().strip() or "ninguna"
 
         pid = self.memoria.guardar_proveedor(
             cuit=cuit_val,
@@ -699,11 +789,14 @@ class FudoExtractorGUI:
             categoria=cat_val,
             caja=caja_val,
             medio_pago=mp_val,
-            confirmado=True
+            confirmado=True,
+            frecuencia_esperada=frec_val,
         )
         messagebox.showinfo("Guardado", f"Parámetros contables de '{prov}' actualizados en memoria (ID #{pid}).")
         self._cargar_proveedores_entrenamiento()
         self._cargar_senales_proveedor(pid)
+        if hasattr(self, "tab_historial"):
+            self.tab_historial.refrescar()
 
     def _eliminar_senal_seleccionada(self):
         sel = self.tree_senales.selection()

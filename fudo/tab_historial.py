@@ -1,0 +1,627 @@
+"""Pestaña 'Historial y Calendario' + diálogo rápido para marcar francos rotativos."""
+import calendar
+from datetime import date, datetime, timedelta
+import os
+from pathlib import Path
+import tkinter as tk
+from tkinter import messagebox, ttk
+from typing import Any, Callable, Dict, List, Optional
+
+from .catalogo import CatalogoFudo
+from .excel import GestorExcel
+from .fechas import analizar_correlatividad
+from .memoria import Memoria
+from .validaciones import formatear_fecha_fudo, parsear_fecha
+
+_MESES_ES = (
+    "", "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+)
+_DIAS_CORTOS_ES = ("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")
+_TIPOS_EXCEPCION = [
+    ("franco", "Franco rotativo"),
+    ("cargado_fudo", "Cargado directo en Fudo"),
+    ("feriado", "Feriado / No trabajado"),
+    ("cerrado", "Local cerrado"),
+]
+
+
+class DialogoFrancosRapidos(tk.Toplevel):
+    """Checklist de los últimos 14 días para marcar francos rotativos antes de procesar."""
+
+    def __init__(self, parent: tk.Misc, memoria: Memoria, on_guardado: Optional[Callable[[], None]] = None):
+        super().__init__(parent)
+        self.memoria = memoria
+        self.on_guardado = on_guardado
+        self.title("Marcar Francos Rotativos / Días Omitidos")
+        self.geometry("460x500")
+        self.resizable(False, False)
+        self.configure(bg="#F8F9F9")
+        self.transient(parent)
+        self.grab_set()
+
+        hoy = date.today()
+        desde = hoy - timedelta(days=13)
+        existentes = memoria.listar_dias_excepcion(desde.isoformat(), hoy.isoformat())
+
+        ttk.Label(
+            self,
+            text="Tildá los días en los que NO trabajaste (los cargó otra persona en Fudo):\n"
+                 "El detector de correlatividad los omitirá y no los usará para rellenar fechas.",
+            padding=10,
+            justify="left",
+        ).pack(anchor="w")
+
+        f_tipo = ttk.Frame(self, padding=(10, 0))
+        f_tipo.pack(fill="x")
+        ttk.Label(f_tipo, text="Motivo para días nuevos:").pack(side="left")
+        self.var_tipo = tk.StringVar(value="franco")
+        ttk.Combobox(
+            f_tipo,
+            textvariable=self.var_tipo,
+            values=[t[0] for t in _TIPOS_EXCEPCION],
+            state="readonly",
+            width=18,
+        ).pack(side="left", padx=8)
+
+        cont = ttk.Frame(self, padding=10)
+        cont.pack(fill="both", expand=True)
+
+        self._vars: Dict[str, tk.BooleanVar] = {}
+        self._existentes = existentes
+        for offset in range(14):
+            dt = hoy - timedelta(days=offset)
+            iso = dt.isoformat()
+            dia_nom = _DIAS_CORTOS_ES[dt.weekday()]
+            var = tk.BooleanVar(value=iso in existentes)
+            self._vars[iso] = var
+            extra = f" [{existentes[iso]['tipo']}]" if iso in existentes else ""
+            etiq = f"{dt.strftime('%d-%m-%Y')} ({dia_nom}){' — Hoy' if offset == 0 else ''}{extra}"
+            ttk.Checkbutton(cont, text=etiq, variable=var).pack(anchor="w", pady=1)
+
+        footer = tk.Frame(self, bg="#EAEDED", pady=8)
+        footer.pack(fill="x", side="bottom")
+        ttk.Button(footer, text="Cancelar", command=self.destroy).pack(side="right", padx=8)
+        ttk.Button(footer, text="💾 Guardar Días", style="Primary.TButton", command=self._guardar).pack(side="right", padx=4)
+
+    def _guardar(self):
+        tipo_nuevo = self.var_tipo.get() or "franco"
+        for iso, var in self._vars.items():
+            if var.get():
+                if iso not in self._existentes:
+                    self.memoria.marcar_dia_excepcion(iso, tipo=tipo_nuevo, nota="Marcado rápido")
+            else:
+                if iso in self._existentes:
+                    self.memoria.quitar_dia_excepcion(iso)
+        if self.on_guardado:
+            self.on_guardado()
+        self.destroy()
+
+
+class TabHistorialCalendario(ttk.Frame):
+    """Pestaña de Calendario mensual de cobertura, francos e historial editable."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        memoria: Memoria,
+        catalogo: CatalogoFudo,
+        base_dir: Path,
+        on_historial_cambiado: Optional[Callable[[], None]] = None,
+    ):
+        super().__init__(parent)
+        self.memoria = memoria
+        self.catalogo = catalogo
+        self.base_dir = Path(base_dir)
+        self.on_historial_cambiado = on_historial_cambiado
+
+        hoy = date.today()
+        self._anio = hoy.year
+        self._mes = hoy.month
+        self._fecha_sel: date = hoy
+        self._ver_todo_mes = tk.BooleanVar(value=False)
+
+        self._celdas_cal: List[Dict[str, Any]] = []
+        self._comps_actuales: List[Dict[str, Any]] = []
+        self._map_prov_display_a_real: Dict[str, str] = {}
+
+        self._construir_ui()
+        self.refrescar()
+
+    def _construir_ui(self):
+        # 1. Barra superior de navegación y filtros
+        top = ttk.LabelFrame(self, text=" Navegación Mensual y Filtro por Proveedor ", padding=8)
+        top.pack(fill="x", padx=10, pady=(8, 4))
+
+        ttk.Button(top, text="◀ Mes Ant.", width=10, command=lambda: self._mover_mes(-1)).pack(side="left", padx=2)
+        self.lbl_mes = ttk.Label(top, text="", font=("Segoe UI", 11, "bold"), width=18, anchor="center")
+        self.lbl_mes.pack(side="left", padx=4)
+        ttk.Button(top, text="Mes Sig. ▶", width=10, command=lambda: self._mover_mes(1)).pack(side="left", padx=2)
+        ttk.Button(top, text="Hoy", width=6, command=self._ir_hoy).pack(side="left", padx=(4, 12))
+
+        ttk.Label(top, text="Proveedor:").pack(side="left", padx=(0, 4))
+        self.var_filtro_prov = tk.StringVar(value="Todos los proveedores")
+        self.combo_prov = ttk.Combobox(top, textvariable=self.var_filtro_prov, state="readonly", width=32)
+        self.combo_prov.pack(side="left", padx=4)
+        self.combo_prov.bind("<<ComboboxSelected>>", lambda _e: self.refrescar())
+
+        ttk.Button(top, text="🔄 Refrescar", command=self.refrescar).pack(side="left", padx=6)
+        ttk.Button(top, text="📥 Exportar Excel Fudo", style="Primary.TButton", command=self._exportar_excel_mes).pack(side="right", padx=4)
+
+        # 2. Resumen de cobertura del mes
+        self.lbl_resumen_mes = tk.Label(self, text="", bg="#F8F9F9", fg="#1B4F72", font=("Segoe UI", 9, "bold"), anchor="w")
+        self.lbl_resumen_mes.pack(fill="x", padx=12, pady=(2, 4))
+
+        # 3. Panel dividido: Calendario izquierda | Comprobantes derecha
+        paned = ttk.PanedWindow(self, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=10, pady=4)
+
+        frame_cal_cont = ttk.LabelFrame(paned, text=" Calendario de Cobertura y Francos ", padding=8)
+        paned.add(frame_cal_cont, weight=5)
+        self._construir_calendario(frame_cal_cont)
+
+        frame_det = ttk.LabelFrame(paned, text=" Comprobantes del Día / Mes ", padding=8)
+        paned.add(frame_det, weight=6)
+        self._construir_tabla_comprobantes(frame_det)
+
+    def _construir_calendario(self, parent: ttk.LabelFrame):
+        # Leyenda
+        ley = ttk.Frame(parent)
+        ley.pack(fill="x", pady=(0, 6))
+        for color, txt in (
+            ("#D4EFDF", "Cubierto"),
+            ("#D6EAF8", "Franco / Fudo"),
+            ("#FCF3CF", "Hueco sin cargar"),
+            ("#F2F3F4", "Sin actividad"),
+        ):
+            swatch = tk.Label(ley, text="   ", bg=color, relief="solid", borderwidth=1)
+            swatch.pack(side="left", padx=(0, 3))
+            ttk.Label(ley, text=txt, font=("Segoe UI", 8)).pack(side="left", padx=(0, 10))
+
+        grid_f = ttk.Frame(parent)
+        grid_f.pack(fill="both", expand=True)
+
+        for col, d_nom in enumerate(_DIAS_CORTOS_ES):
+            ttk.Label(grid_f, text=d_nom, font=("Segoe UI", 9, "bold"), anchor="center").grid(
+                row=0, column=col, sticky="ew", padx=2, pady=2
+            )
+            grid_f.columnconfigure(col, weight=1, uniform="calcol")
+
+        self._celdas_cal = []
+        for fila in range(1, 7):
+            grid_f.rowconfigure(fila, weight=1, uniform="calrow")
+            for col in range(7):
+                btn = tk.Button(
+                    grid_f,
+                    text="",
+                    font=("Segoe UI", 8),
+                    relief="groove",
+                    borderwidth=1,
+                    bg="#F2F3F4",
+                    fg="#2C3E50",
+                    justify="center",
+                    wraplength=88,
+                )
+                btn.grid(row=fila, column=col, sticky="nsew", padx=2, pady=2)
+                self._celdas_cal.append({"btn": btn, "fecha": None})
+
+        # Controles de Franco / Excepción sobre el día seleccionado
+        exc_f = ttk.LabelFrame(parent, text=" Excepción del Día Seleccionado ", padding=6)
+        exc_f.pack(fill="x", pady=(8, 0))
+
+        self.lbl_dia_sel = ttk.Label(exc_f, text="", font=("Segoe UI", 9, "bold"))
+        self.lbl_dia_sel.pack(anchor="w", pady=(0, 4))
+
+        row_e = ttk.Frame(exc_f)
+        row_e.pack(fill="x")
+        self.var_tipo_exc = tk.StringVar(value="franco")
+        ttk.Combobox(
+            row_e,
+            textvariable=self.var_tipo_exc,
+            values=[t[0] for t in _TIPOS_EXCEPCION],
+            state="readonly",
+            width=14,
+        ).pack(side="left", padx=(0, 4))
+
+        self.var_nota_exc = tk.StringVar()
+        ttk.Entry(row_e, textvariable=self.var_nota_exc, width=22).pack(side="left", fill="x", expand=True, padx=4)
+
+        self.btn_toggle_exc = ttk.Button(row_e, text="📌 Marcar Franco", command=self._toggle_excepcion_dia)
+        self.btn_toggle_exc.pack(side="right", padx=2)
+
+    def _construir_tabla_comprobantes(self, parent: ttk.LabelFrame):
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", pady=(0, 4))
+        self.lbl_titulo_lista = ttk.Label(bar, text="Comprobantes", font=("Segoe UI", 9, "bold"))
+        self.lbl_titulo_lista.pack(side="left")
+
+        ttk.Checkbutton(
+            bar,
+            text="Ver todo el mes",
+            variable=self._ver_todo_mes,
+            command=self._cargar_lista_comprobantes,
+        ).pack(side="right")
+
+        cont_t = ttk.Frame(parent)
+        cont_t.pack(fill="both", expand=True)
+
+        cols = ("fecha", "proveedor", "comprobante", "monto", "origen", "archivo")
+        self.tree_comp = ttk.Treeview(cont_t, columns=cols, show="headings", selectmode="browse")
+        for c, tit, w, anc in (
+            ("fecha", "Fecha", 85, "center"),
+            ("proveedor", "Proveedor", 150, "w"),
+            ("comprobante", "Tipo / Nro", 125, "w"),
+            ("monto", "Monto", 90, "e"),
+            ("origen", "Origen Fecha", 105, "center"),
+            ("archivo", "Archivo", 150, "w"),
+        ):
+            self.tree_comp.heading(c, text=tit)
+            self.tree_comp.column(c, width=w, anchor=anc)
+
+        sy = ttk.Scrollbar(cont_t, orient="vertical", command=self.tree_comp.yview)
+        self.tree_comp.configure(yscrollcommand=sy.set)
+        self.tree_comp.pack(side="left", fill="both", expand=True)
+        sy.pack(side="right", fill="y")
+
+        btns = ttk.Frame(parent)
+        btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(btns, text="✏️ Editar Comprobante...", command=self._editar_seleccionado).pack(side="left", padx=2)
+        ttk.Button(btns, text="🖼 Abrir Archivo", command=self._abrir_archivo_seleccionado).pack(side="left", padx=2)
+        ttk.Button(btns, text="🗑 Eliminar", command=self._eliminar_seleccionado).pack(side="right", padx=2)
+
+    def _mover_mes(self, delta: int):
+        m = self._mes + delta
+        y = self._anio
+        if m < 1:
+            m = 12
+            y -= 1
+        elif m > 12:
+            m = 1
+            y += 1
+        self._anio, self._mes = y, m
+        ultimo_dia = calendar.monthrange(y, m)[1]
+        self._fecha_sel = date(y, m, min(self._fecha_sel.day, ultimo_dia))
+        self.refrescar()
+
+    def _ir_hoy(self):
+        hoy = date.today()
+        self._anio, self._mes = hoy.year, hoy.month
+        self._fecha_sel = hoy
+        self.refrescar()
+
+    def _proveedor_filtrado_real(self) -> Optional[str]:
+        sel = self.var_filtro_prov.get()
+        if not sel or sel == "Todos los proveedores":
+            return None
+        return self._map_prov_display_a_real.get(sel, sel)
+
+    def refrescar(self):
+        # Actualizar lista de proveedores con indicador de frecuencia
+        provs_mem = self.memoria.listar_proveedores_memoria()
+        self._map_prov_display_a_real = {}
+        opciones = ["Todos los proveedores"]
+        vistos = set()
+
+        for p in provs_mem:
+            nom = (p.get("proveedor_fudo") or p.get("razon_social") or "").strip()
+            if not nom or nom == "Sin identificar" or nom in vistos:
+                continue
+            vistos.add(nom)
+            frec = (p.get("frecuencia_esperada") or "ninguna").lower()
+            disp = f"{nom} [{frec}]" if frec != "ninguna" else nom
+            self._map_prov_display_a_real[disp] = nom
+            opciones.append(disp)
+
+        for comp_p in self.memoria.listar_proveedores_con_articulos():
+            if comp_p and comp_p != "Sin identificar" and comp_p not in vistos:
+                vistos.add(comp_p)
+                self._map_prov_display_a_real[comp_p] = comp_p
+                opciones.append(comp_p)
+
+        actual = self.var_filtro_prov.get()
+        self.combo_prov["values"] = opciones
+        if actual not in opciones:
+            self.var_filtro_prov.set("Todos los proveedores")
+
+        self.lbl_mes.config(text=f"{_MESES_ES[self._mes]} {self._anio}")
+
+        primer_dia = date(self._anio, self._mes, 1)
+        ultimo_dia = date(self._anio, self._mes, calendar.monthrange(self._anio, self._mes)[1])
+        hoy = date.today()
+
+        prov_real = self._proveedor_filtrado_real()
+        cubiertas_map = self.memoria.fechas_cubiertas(
+            desde_iso=primer_dia.isoformat(),
+            hasta_iso=ultimo_dia.isoformat(),
+            proveedor_nombre=prov_real,
+        )
+        excepciones_raw = self.memoria.listar_dias_excepcion(primer_dia.isoformat(), ultimo_dia.isoformat())
+        excepciones_dt = {parsear_fecha(k): v["tipo"] for k, v in excepciones_raw.items() if parsear_fecha(k)}
+
+        # Rango activo para analizar huecos del mes
+        fechas_cub_dt = [parsear_fecha(k) for k in cubiertas_map.keys() if parsear_fecha(k)]
+        if fechas_cub_dt:
+            rango_desde = min(fechas_cub_dt)
+            rango_hasta = min(hoy, ultimo_dia) if (self._anio == hoy.year and self._mes == hoy.month) else max(fechas_cub_dt)
+            res_corr = analizar_correlatividad(fechas_cub_dt, excepciones_dt, rango_desde, max(rango_desde, rango_hasta))
+            huecos_set = set(res_corr.huecos)
+            total_monto_mes = sum(v["monto_total"] for v in cubiertas_map.values())
+            total_tk_mes = sum(v["cantidad"] for v in cubiertas_map.values())
+            self.lbl_resumen_mes.config(
+                text=f"{prov_real or 'Todos'}: {total_tk_mes} comprobantes (${total_monto_mes:,.2f}) | "
+                     f"{len(res_corr.dias_cubiertos)} días cubiertos | {len(excepciones_dt)} francos/excepciones | "
+                     f"{len(huecos_set)} huecos detectados ({res_corr.cobertura_pct:.0f}% cobertura)"
+            )
+        else:
+            huecos_set = set()
+            self.lbl_resumen_mes.config(
+                text=f"{prov_real or 'Todos'}: sin comprobantes en {_MESES_ES[self._mes]} {self._anio} | "
+                     f"{len(excepciones_dt)} francos/excepciones marcados"
+            )
+
+        # Pintar grilla 7x6
+        offset_inicio = primer_dia.weekday()  # 0=Lun
+        total_dias = calendar.monthrange(self._anio, self._mes)[1]
+
+        for idx, celda in enumerate(self._celdas_cal):
+            btn = celda["btn"]
+            dia_num = idx - offset_inicio + 1
+            if 1 <= dia_num <= total_dias:
+                dt = date(self._anio, self._mes, dia_num)
+                iso = dt.isoformat()
+                celda["fecha"] = dt
+                info_cub = cubiertas_map.get(iso)
+                info_exc = excepciones_raw.get(iso)
+
+                lineas = [str(dia_num)]
+                bg = "#F2F3F4"
+                fg = "#2C3E50"
+                if info_cub:
+                    bg = "#D4EFDF"
+                    fg = "#145A32"
+                    lineas.append(f"{info_cub['cantidad']} tk")
+                    lineas.append(f"${info_cub['monto_total']:,.0f}")
+                elif info_exc:
+                    bg = "#D6EAF8"
+                    fg = "#1B4F72"
+                    lineas.append(info_exc["tipo"][:9])
+                elif dt in huecos_set:
+                    bg = "#FCF3CF"
+                    fg = "#7D6608"
+                    lineas.append("HUECO")
+
+                borde = 3 if dt == self._fecha_sel else 1
+                relief = "solid" if dt == self._fecha_sel else "groove"
+                btn.config(
+                    text="\n".join(lineas),
+                    bg=bg,
+                    fg=fg,
+                    borderwidth=borde,
+                    relief=relief,
+                    state="normal",
+                    command=lambda d=dt: self._seleccionar_dia(d),
+                )
+            else:
+                celda["fecha"] = None
+                btn.config(text="", bg="#F8F9F9", relief="flat", borderwidth=0, state="disabled", command=lambda: None)
+
+        self._actualizar_panel_excepcion()
+        self._cargar_lista_comprobantes()
+
+    def _seleccionar_dia(self, dt: date):
+        self._fecha_sel = dt
+        self._ver_todo_mes.set(False)
+        self.refrescar()
+
+    def _actualizar_panel_excepcion(self):
+        iso = self._fecha_sel.isoformat()
+        excs = self.memoria.listar_dias_excepcion(iso, iso)
+        info = excs.get(iso)
+        dia_nom = _DIAS_CORTOS_ES[self._fecha_sel.weekday()]
+        if info:
+            self.lbl_dia_sel.config(text=f"{self._fecha_sel.strftime('%d-%m-%Y')} ({dia_nom}) — Marcado como: {info['tipo']}")
+            self.var_tipo_exc.set(info.get("tipo") or "franco")
+            self.var_nota_exc.set(info.get("nota") or "")
+            self.btn_toggle_exc.config(text="✖ Quitar Marca")
+        else:
+            self.lbl_dia_sel.config(text=f"{self._fecha_sel.strftime('%d-%m-%Y')} ({dia_nom}) — Día laboral normal")
+            self.var_nota_exc.set("")
+            self.btn_toggle_exc.config(text="📌 Marcar Franco / Excepción")
+
+    def _toggle_excepcion_dia(self):
+        iso = self._fecha_sel.isoformat()
+        excs = self.memoria.listar_dias_excepcion(iso, iso)
+        if iso in excs:
+            self.memoria.quitar_dia_excepcion(iso)
+        else:
+            self.memoria.marcar_dia_excepcion(
+                iso,
+                tipo=self.var_tipo_exc.get() or "franco",
+                nota=self.var_nota_exc.get().strip(),
+            )
+        self.refrescar()
+
+    def _cargar_lista_comprobantes(self):
+        for it in self.tree_comp.get_children():
+            self.tree_comp.delete(it)
+
+        prov_real = self._proveedor_filtrado_real()
+        if self._ver_todo_mes.get():
+            desde = date(self._anio, self._mes, 1).isoformat()
+            hasta = date(self._anio, self._mes, calendar.monthrange(self._anio, self._mes)[1]).isoformat()
+            self.lbl_titulo_lista.config(text=f"Comprobantes de {_MESES_ES[self._mes]} {self._anio}")
+        else:
+            desde = hasta = self._fecha_sel.isoformat()
+            self.lbl_titulo_lista.config(text=f"Comprobantes del {self._fecha_sel.strftime('%d-%m-%Y')}")
+
+        self._comps_actuales = self.memoria.listar_comprobantes(
+            desde_iso=desde,
+            hasta_iso=hasta,
+            proveedor_nombre=prov_real,
+            limite=500,
+        )
+        for comp in self._comps_actuales:
+            comp_txt = f"{comp.get('tipo') or ''} {comp.get('numero_norm') or ''}".strip() or "-"
+            monto = float(comp.get("monto") or 0.0)
+            self.tree_comp.insert(
+                "",
+                "end",
+                iid=comp["hash"],
+                values=(
+                    formatear_fecha_fudo(comp.get("fecha_iso") or comp.get("fecha") or ""),
+                    comp.get("proveedor_display") or "Sin identificar",
+                    comp_txt,
+                    f"${monto:,.2f}",
+                    comp.get("fecha_origen") or "impresa",
+                    comp.get("archivo") or "-",
+                ),
+            )
+
+    def _obtener_seleccionado(self) -> Optional[Dict[str, Any]]:
+        sel = self.tree_comp.selection()
+        if not sel:
+            messagebox.showinfo("Aviso", "Seleccioná un comprobante de la lista.", parent=self)
+            return None
+        h = sel[0]
+        return next((c for c in self._comps_actuales if c["hash"] == h), None)
+
+    def _editar_seleccionado(self):
+        comp = self._obtener_seleccionado()
+        if not comp:
+            return
+
+        diag = tk.Toplevel(self)
+        diag.title(f"Editar Comprobante — {comp.get('archivo') or ''}")
+        diag.geometry("460x320")
+        diag.resizable(False, False)
+        diag.transient(self)
+        diag.grab_set()
+
+        frm = ttk.Frame(diag, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        v_fecha = tk.StringVar(value=formatear_fecha_fudo(comp.get("fecha_iso") or comp.get("fecha") or ""))
+        v_prov = tk.StringVar(value=comp.get("proveedor_display") or "")
+        v_monto = tk.StringVar(value=f"{float(comp.get('monto') or 0.0):.2f}")
+        v_tipo = tk.StringVar(value=comp.get("tipo") or "Factura B")
+        v_nro = tk.StringVar(value=comp.get("numero_norm") or "")
+
+        provs = sorted(set(self.catalogo.proveedores) | set(self.memoria.listar_nombres_proveedores()), key=str.lower)
+
+        ttk.Label(frm, text="Fecha (DD-MM-AAAA):").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_fecha, width=22).grid(row=0, column=1, sticky="w", padx=6, pady=4)
+
+        ttk.Label(frm, text="Proveedor:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_prov, values=provs, width=32).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+
+        ttk.Label(frm, text="Monto ($):").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_monto, width=22).grid(row=2, column=1, sticky="w", padx=6, pady=4)
+
+        ttk.Label(frm, text="Tipo Comprobante:").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=v_tipo, values=self.catalogo.tipos_comprobante, width=24).grid(row=3, column=1, sticky="w", padx=6, pady=4)
+
+        ttk.Label(frm, text="N° Comprobante:").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=v_nro, width=24).grid(row=4, column=1, sticky="w", padx=6, pady=4)
+
+        frm.columnconfigure(1, weight=1)
+
+        def _guardar():
+            f_dt = parsear_fecha(v_fecha.get().strip())
+            if not f_dt:
+                messagebox.showwarning("Fecha inválida", "Ingresá una fecha válida (ej. 14-12-2026).", parent=diag)
+                return
+            try:
+                m_val = round(float(v_monto.get().strip().replace(",", ".")), 2)
+            except ValueError:
+                messagebox.showwarning("Monto inválido", "Ingresá un monto numérico válido.", parent=diag)
+                return
+
+            prov_n = v_prov.get().strip() or "Sin identificar"
+            mem_p = self.memoria.buscar_por_nombre(prov_n)
+            pid = mem_p["id"] if mem_p else comp.get("proveedor_id")
+
+            self.memoria.actualizar_comprobante(
+                comp["hash"],
+                fecha=f_dt.strftime("%d-%m-%Y"),
+                monto=m_val,
+                proveedor_nombre=prov_n,
+                proveedor_id=pid,
+                tipo=v_tipo.get().strip() or None,
+                numero_norm=v_nro.get().strip() or None,
+                fecha_origen="editada_historial",
+            )
+            self._fecha_sel = f_dt
+            self._anio, self._mes = f_dt.year, f_dt.month
+            diag.destroy()
+            self.refrescar()
+            if self.on_historial_cambiado:
+                self.on_historial_cambiado()
+
+        ttk.Button(diag, text="💾 Guardar Cambios", style="Primary.TButton", command=_guardar).pack(pady=10)
+
+    def _abrir_archivo_seleccionado(self):
+        comp = self._obtener_seleccionado()
+        if not comp or not comp.get("archivo"):
+            return
+        nombre = comp["archivo"]
+        for carpeta in (self.base_dir / "procesados", self.base_dir / "input_tickets", self.base_dir):
+            cand = carpeta / nombre
+            if cand.exists():
+                os.startfile(cand)
+                return
+        messagebox.showinfo("Archivo no encontrado", f"No se encontró '{nombre}' en procesados/ ni input_tickets/.", parent=self)
+
+    def _eliminar_seleccionado(self):
+        comp = self._obtener_seleccionado()
+        if not comp:
+            return
+        ok = messagebox.askyesno(
+            "Eliminar comprobante",
+            f"¿Eliminar '{comp.get('archivo')}' ({comp.get('proveedor_display')}, ${float(comp.get('monto') or 0):,.2f}) "
+            "del historial y de los artículos de precios?",
+            parent=self,
+        )
+        if not ok:
+            return
+        self.memoria.eliminar_comprobante(comp["hash"])
+        self.refrescar()
+        if self.on_historial_cambiado:
+            self.on_historial_cambiado()
+
+    def _exportar_excel_mes(self):
+        desde = date(self._anio, self._mes, 1).isoformat()
+        hasta = date(self._anio, self._mes, calendar.monthrange(self._anio, self._mes)[1]).isoformat()
+        prov_real = self._proveedor_filtrado_real()
+        comps = self.memoria.listar_comprobantes(desde_iso=desde, hasta_iso=hasta, proveedor_nombre=prov_real, limite=5000)
+        if not comps:
+            messagebox.showinfo("Sin datos", "No hay comprobantes en este mes/filtro para exportar.", parent=self)
+            return
+
+        filas_gastos = []
+        for c in reversed(comps):
+            f_fudo = formatear_fecha_fudo(c.get("fecha_iso") or c.get("fecha") or "")
+            filas_gastos.append({
+                "fecha": f_fudo,
+                "monto": float(c.get("monto") or 0.0),
+                "proveedor": c.get("proveedor_display") or "Sin identificar",
+                "categoria": c.get("categoria") or "Compras y proveedores",
+                "comentario": c.get("comentario") or "",
+                "tipo_comprobante": c.get("tipo") or "Factura B",
+                "numero_comprobante": c.get("numero_norm") or "",
+                "medio_pago": c.get("medio_pago") or "Efectivo",
+                "caja": c.get("caja") or "",
+                "fecha_pago": f_fudo,
+                "fecha_vencimiento": None,
+            })
+
+        dir_out = self.base_dir / "output_fudo"
+        dir_out.mkdir(parents=True, exist_ok=True)
+        destino = dir_out / f"Gastos_Historial_{self._anio}{self._mes:02d}_{datetime.now().strftime('%H%M%S')}.xlsx"
+        gestor = GestorExcel(template_path=self.base_dir / "Plantilla-Gastos.xlsx", catalogo=self.catalogo)
+        wb = gestor.crear_workbook(destino)
+        gestor.escribir_lote(wb, filas_gastos, [])
+        wb.save(destino)
+        wb.close()
+
+        if messagebox.askyesno("Excel exportado", f"Archivo generado:\n{destino.name}\n\n¿Deseás abrirlo ahora?", parent=self):
+            os.startfile(destino)

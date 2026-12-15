@@ -1,36 +1,181 @@
 """Router de procesamiento: decide la estrategia por tipo de ticket,
-resuelve la identidad del proveedor (por CUIT, catálogo o huella),
-ejecuta validaciones determinísticas y prepara las filas para Fudo.
+resuelve la identidad del proveedor (por CUIT, catálogo, reglas o huella),
+evalúa fechas y correlatividad, detecta duplicados y prepara las filas para Fudo.
 """
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .catalogo import CatalogoFudo
 from .config import Config
+from .duplicados import InfoDuplicado, verificar_duplicado_en_lote_exacto, verificar_duplicado_probable
 from .esquema import ExtraccionComprobante, TipoDocumento
 from .extractores import IANoDisponible, MotorIA, construir_prompt
+from .fechas import (
+    CandidatoFecha,
+    PistaFechaArchivo,
+    ResumenCorrelatividad,
+    analizar_correlatividad,
+    evaluar_fecha_comprobante,
+    extraer_pistas_fecha_archivo,
+)
 from .huella import Candidato, rankear, senales_de
 from .imagen import abrir_imagen, hash_archivo, optimizar_para_ia
 from .memoria import Memoria
-from .ocr_offline import easyocr_disponible, extraer_con_ocr_offline
+from .ocr_offline import extraer_con_ocr_offline
 from .precios import extraer_articulos_de_comentario
 from .qr_arca import DatosQR, leer_qr_arca
+from .reglas import (
+    ReglaNegocio,
+    contexto_desde_extraccion,
+    evaluar_reglas_fase_carga,
+    evaluar_reglas_fase_identidad,
+)
 from .validaciones import (
     analizar_saldo_anterior,
     cuit_valido,
     evaluar_y_prorratear_impuestos,
     formatear_cuit,
     formatear_fecha_fudo,
+    formatear_fecha_iso,
     normalizar_medio_pago,
     normalizar_numero_comprobante,
     normalizar_texto,
     parsear_fecha,
     solo_digitos,
-    validar_fecha,
 )
+
+
+@dataclass
+class ContextoLote:
+    pistas_por_archivo: Dict[str, List[PistaFechaArchivo]] = field(default_factory=dict)
+    fechas_lote: List[date] = field(default_factory=list)
+    registros_lote: List[Dict[str, Any]] = field(default_factory=list)
+    dias_excepcion: Dict[date, str] = field(default_factory=dict)
+    reglas_activas: List[ReglaNegocio] = field(default_factory=list)
+    params_operativos: Dict[str, Any] = field(default_factory=dict)
+
+    def recargar_reglas(self, memoria: Memoria) -> None:
+        self.reglas_activas = [ReglaNegocio.from_dict(r) for r in memoria.listar_reglas(solo_activas=True)]
+
+    def recargar_excepciones(self, memoria: Memoria) -> None:
+        raw = memoria.listar_dias_excepcion()
+        out: Dict[date, str] = {}
+        for f_iso, info in raw.items():
+            dt = parsear_fecha(f_iso)
+            if dt:
+                out[dt] = info.get("tipo") or "franco"
+        self.dias_excepcion = out
+
+    def registrar_en_lote(
+        self,
+        *,
+        hash_sha256: str,
+        cuit: Optional[str],
+        tipo: str,
+        numero_norm: str,
+        numero_comprobante: str,
+        fecha_obj: Optional[date],
+        monto: float,
+        archivo: str,
+        proveedor_id: Optional[int],
+        proveedor_nombre: str,
+    ) -> None:
+        if fecha_obj:
+            self.fechas_lote.append(fecha_obj)
+        self.registros_lote.append({
+            "hash": hash_sha256,
+            "cuit": solo_digitos(cuit),
+            "tipo": tipo,
+            "numero_norm": numero_norm,
+            "numero_comprobante": numero_comprobante,
+            "fecha": formatear_fecha_fudo(fecha_obj) if fecha_obj else None,
+            "fecha_iso": fecha_obj.isoformat() if fecha_obj else None,
+            "monto": round(float(monto or 0.0), 2),
+            "archivo": archivo,
+            "proveedor_id": proveedor_id,
+            "proveedor_nombre": proveedor_nombre,
+        })
+
+    def fechas_lote_de_proveedor(
+        self,
+        proveedor_id: Optional[int],
+        proveedor_nombre: Optional[str],
+    ) -> List[date]:
+        p_norm = normalizar_texto(proveedor_nombre) if proveedor_nombre else ""
+        res: List[date] = []
+        for reg in self.registros_lote:
+            dt = parsear_fecha(reg.get("fecha_iso"))
+            if not dt:
+                continue
+            if proveedor_id is not None and reg.get("proveedor_id") == proveedor_id:
+                res.append(dt)
+            elif p_norm and normalizar_texto(reg.get("proveedor_nombre")) == p_norm:
+                res.append(dt)
+        return res
+
+
+def crear_contexto_lote(
+    memoria: Memoria,
+    archivos: Optional[List[Path]] = None,
+    cfg: type[Config] = Config,
+) -> ContextoLote:
+    """Construye el ContextoLote pre-escaneando pistas de fecha, excepciones y reglas."""
+    ctx = ContextoLote()
+    ctx.recargar_reglas(memoria)
+    ctx.recargar_excepciones(memoria)
+    ctx.params_operativos = memoria.cargar_parametros_operativos(cfg)
+    for ruta in archivos or ():
+        try:
+            ctx.pistas_por_archivo[str(ruta.resolve())] = extraer_pistas_fecha_archivo(ruta)
+        except Exception:
+            pass
+    return ctx
+
+
+def resumen_correlatividad_lote(
+    memoria: Memoria,
+    contexto: ContextoLote,
+    hoy: Optional[date] = None,
+) -> Tuple[Optional[ResumenCorrelatividad], List[Tuple[str, List[date]]]]:
+    """Calcula el resumen de correlatividad global y los huecos de proveedores diarios."""
+    hoy_ref = hoy or date.today()
+    max_dias = int(contexto.params_operativos.get("max_dias_antiguedad", 21))
+    fechas_vistas = [parsear_fecha(r.get("fecha_iso")) for r in contexto.registros_lote]
+    fechas_vistas = [f for f in fechas_vistas if f and f <= hoy_ref and (hoy_ref - f).days <= max_dias]
+    if not fechas_vistas:
+        return None, []
+
+    desde = min(fechas_vistas)
+    hasta = max(fechas_vistas)
+    cubiertas_bd = {parsear_fecha(f) for f in memoria.fechas_cubiertas(desde.isoformat(), hasta.isoformat()).keys()}
+    cubiertas_tot = {f for f in (cubiertas_bd | set(fechas_vistas)) if f is not None}
+    res_global = analizar_correlatividad(cubiertas_tot, contexto.dias_excepcion, desde, hasta)
+
+    huecos_recurrentes: List[Tuple[str, List[date]]] = []
+    for prov in memoria.listar_proveedores_recurrentes():
+        if (prov.get("frecuencia_esperada") or "").lower() != "diario":
+            continue
+        nombre_p = prov.get("proveedor_fudo") or prov.get("razon_social") or f"Proveedor #{prov['id']}"
+        cub_p_bd = {
+            parsear_fecha(f)
+            for f in memoria.fechas_cubiertas(
+                desde.isoformat(),
+                hasta.isoformat(),
+                proveedor_id=prov["id"],
+                proveedor_nombre=nombre_p,
+            ).keys()
+        }
+        cub_p_lote = set(contexto.fechas_lote_de_proveedor(prov["id"], nombre_p))
+        cub_p = {f for f in (cub_p_bd | cub_p_lote) if f is not None}
+        if cub_p:
+            res_p = analizar_correlatividad(cub_p, contexto.dias_excepcion, desde, hasta)
+            if res_p.huecos:
+                huecos_recurrentes.append((nombre_p, res_p.huecos))
+
+    return res_global, huecos_recurrentes
 
 
 @dataclass
@@ -56,6 +201,13 @@ class ResultadoProcesamiento:
     impuestos_detalle: Dict[str, Any] = field(default_factory=dict)
     resumen_impuestos: str = ""
     fila_impuestos: Optional[Dict[str, Any]] = None
+    fecha_original: Optional[str] = None
+    fecha_origen: str = "impresa"
+    candidatos_fecha: List[CandidatoFecha] = field(default_factory=list)
+    notas_automatizacion: List[str] = field(default_factory=list)
+    reglas_aplicadas: List[str] = field(default_factory=list)
+    duplicado_probable: Optional[InfoDuplicado] = None
+    proveedores_excluidos: List[str] = field(default_factory=list)
 
 
 class RouterTickets:
@@ -71,10 +223,13 @@ class RouterTickets:
         lote_id: str,
         proveedor_fijado: Optional[str] = None,
         deferir_si_revisar: bool = False,
+        contexto_lote: Optional[ContextoLote] = None,
     ) -> ResultadoProcesamiento:
         h = hash_archivo(ruta)
+        ctx_lote = contexto_lote or crear_contexto_lote(self.memoria, cfg=self.cfg)
+        params = ctx_lote.params_operativos or self.memoria.cargar_parametros_operativos(self.cfg)
 
-        # 1. Detección de duplicado por contenido exacto (hash SHA-256)
+        # 1. Detección de duplicado por contenido exacto (hash SHA-256 en BD y lote)
         archivo_previo = self.memoria.hash_procesado(h)
         if archivo_previo:
             return ResultadoProcesamiento(
@@ -84,9 +239,23 @@ class RouterTickets:
                 estrategia="HASH_DUPLICADO",
                 motivos=[f"Este archivo ya fue procesado anteriormente (original: {archivo_previo})"]
             )
+        dup_lote_h = verificar_duplicado_en_lote_exacto(h, None, None, "", ctx_lote.registros_lote)
+        if dup_lote_h:
+            return ResultadoProcesamiento(
+                archivo=ruta,
+                hash_sha256=h,
+                estado="DUPLICADO",
+                estrategia="HASH_DUPLICADO_LOTE",
+                motivos=[dup_lote_h.motivo]
+            )
 
         img_completa = abrir_imagen(ruta)
         datos_qr: Optional[DatosQR] = None
+
+        # Pistas de fecha del archivo (nombre WhatsApp / EXIF / carpeta / mtime)
+        pistas_archivo = ctx_lote.pistas_por_archivo.get(str(ruta.resolve()))
+        if pistas_archivo is None:
+            pistas_archivo = extraer_pistas_fecha_archivo(ruta)
 
         # 2. Intento de lectura de QR ARCA
         if img_completa:
@@ -107,6 +276,17 @@ class RouterTickets:
                     estrategia="QR_DUPLICADO_FISCAL",
                     motivos=[f"Factura fiscalmente duplicada (ya registrada en {dup_previo}: CUIT {datos_qr.cuit} {datos_qr.tipo_fudo} {datos_qr.numero})"]
                 )
+            dup_lote_qr = verificar_duplicado_en_lote_exacto(
+                h, datos_qr.cuit, datos_qr.tipo_fudo, num_norm_qr, ctx_lote.registros_lote
+            )
+            if dup_lote_qr:
+                return ResultadoProcesamiento(
+                    archivo=ruta,
+                    hash_sha256=h,
+                    estado="DUPLICADO",
+                    estrategia="QR_DUPLICADO_LOTE",
+                    motivos=[dup_lote_qr.motivo]
+                )
 
         # 3. Extracción de datos (IA o contingencia OCR)
         extraccion: Optional[ExtraccionComprobante] = None
@@ -126,7 +306,6 @@ class RouterTickets:
                     extraccion = res_ia.extraccion
                     estrategia_usada = f"QR_ARCA + {res_ia.motor}"
                 except IANoDisponible:
-                    # IA no disponible pero tenemos el QR: podemos procesar la cabecera exacta offline
                     extraccion = ExtraccionComprobante(
                         tipo_documento=TipoDocumento.factura_electronica,
                         evidencia_tipo="QR ARCA verificado offline",
@@ -157,7 +336,6 @@ class RouterTickets:
                 )
                 estrategia_usada = "QR_ARCA (OFFLINE)"
 
-            # Forzar los campos fiscales determinísticos del QR
             extraccion.cuit_emisor = datos_qr.cuit
             extraccion.fecha_emision = datos_qr.fecha
             extraccion.tipo_comprobante = datos_qr.tipo_fudo
@@ -165,7 +343,6 @@ class RouterTickets:
             extraccion.monto_total = datos_qr.importe_pesos
 
         else:
-            # Sin QR: extracción general con IA
             if self.ia.disponible:
                 try:
                     prompt = construir_prompt(self.catalogo, proveedor_fijado=proveedor_fijado)
@@ -174,7 +351,6 @@ class RouterTickets:
                     estrategia_usada = res_ia.motor
 
                 except IANoDisponible as e:
-                    # IA no respondió: probar OCR local si está disponible o mandar a pendientes
                     if (self.cfg.ocr_si_falla_ia or not self.ia.disponible) and img_completa:
                         try:
                             extraccion = extraer_con_ocr_offline(ruta, img_completa)
@@ -192,7 +368,6 @@ class RouterTickets:
                             motivos=[f"Servicio de IA saturado o sin conexión. Guardado en cola de pendientes (intento {intentos})."]
                         )
             else:
-                # Sin IA configurada: probar OCR local
                 if img_completa:
                     try:
                         extraccion = extraer_con_ocr_offline(ruta, img_completa)
@@ -230,6 +405,21 @@ class RouterTickets:
         if info_imp.articulos_con_impuestos:
             extraccion.articulos = info_imp.articulos_con_impuestos
 
+        notas_auto: List[str] = []
+        reglas_aplicadas: List[str] = []
+
+        # 3.5 Reglas de Negocio — Fase A (asignación o exclusión de proveedor)
+        ctx_regla_a = contexto_desde_extraccion(
+            extraccion,
+            archivo=ruta.name,
+            tiene_qr=bool(datos_qr),
+            monto=monto_float,
+        )
+        res_reg_id = evaluar_reglas_fase_identidad(ctx_lote.reglas_activas, ctx_regla_a)
+        excluidos_norm = {normalizar_texto(x) for x in res_reg_id.proveedores_excluidos if normalizar_texto(x)}
+        reglas_aplicadas.extend(res_reg_id.reglas_aplicadas)
+        notas_auto.extend(res_reg_id.notas)
+
         # 4. Reconciliación del Proveedor y Memoria por Huella
         cuit_clean = extraccion.cuit_emisor if cuit_valido(extraccion.cuit_emisor) else None
         proveedor_final = ""
@@ -237,8 +427,20 @@ class RouterTickets:
         caja_final = ""
         medio_pago_final = ""
         proveedor_id_asoc = None
+        es_prov_recurrente = False
         candidatos_huella: List[Candidato] = []
         motivo_proveedor = ""
+
+        def _cargar_habitos_mem(mem_row: Optional[Dict[str, Any]]):
+            nonlocal categoria_final, caja_final, medio_pago_final, proveedor_id_asoc, es_prov_recurrente
+            if not mem_row:
+                return
+            categoria_final = mem_row.get("categoria_habitual") or ""
+            caja_final = mem_row.get("caja_habitual") or ""
+            medio_pago_final = mem_row.get("medio_pago_habitual") or ""
+            proveedor_id_asoc = mem_row.get("id")
+            frec = (mem_row.get("frecuencia_esperada") or "ninguna").lower()
+            es_prov_recurrente = frec != "ninguna"
 
         # A0) Proveedor fijado explícitamente por el usuario para el lote
         if proveedor_fijado and proveedor_fijado.strip():
@@ -246,78 +448,86 @@ class RouterTickets:
             motivo_proveedor = f"Lote asignado a '{proveedor_final}'"
             mem_fij = self.memoria.buscar_por_nombre(proveedor_final)
             if mem_fij:
-                categoria_final = mem_fij["categoria_habitual"] or ""
-                caja_final = mem_fij["caja_habitual"] or ""
-                medio_pago_final = mem_fij["medio_pago_habitual"] or ""
-                proveedor_id_asoc = mem_fij["id"]
+                _cargar_habitos_mem(mem_fij)
             else:
                 prov_cat, _ = self.catalogo.proveedor_catalogo(proveedor_final)
                 if prov_cat:
                     proveedor_final = prov_cat
 
+        # A1) Regla de identidad asignó proveedor
+        if not proveedor_final and res_reg_id.proveedor_asignado:
+            cand_reg = res_reg_id.proveedor_asignado
+            if normalizar_texto(cand_reg) not in excluidos_norm:
+                proveedor_final = cand_reg
+                motivo_proveedor = f"Regla de negocio ({cand_reg})"
+                mem_reg = self.memoria.buscar_por_nombre(proveedor_final)
+                if mem_reg:
+                    _cargar_habitos_mem(mem_reg)
+
         # A) Búsqueda por CUIT en memoria
         if not proveedor_final:
             datos_mem_cuit = self.memoria.buscar_por_cuit(cuit_clean) if cuit_clean else None
             if datos_mem_cuit:
-                proveedor_final = datos_mem_cuit["proveedor_fudo"] or datos_mem_cuit["razon_social"]
-                categoria_final = datos_mem_cuit["categoria_habitual"] or ""
-                caja_final = datos_mem_cuit["caja_habitual"] or ""
-                medio_pago_final = datos_mem_cuit["medio_pago_habitual"] or ""
-                proveedor_id_asoc = datos_mem_cuit["id"]
-                motivo_proveedor = f"CUIT {formatear_cuit(cuit_clean)} en memoria"
+                nom_cuit = datos_mem_cuit["proveedor_fudo"] or datos_mem_cuit["razon_social"]
+                if normalizar_texto(nom_cuit) not in excluidos_norm:
+                    proveedor_final = nom_cuit
+                    _cargar_habitos_mem(datos_mem_cuit)
+                    motivo_proveedor = f"CUIT {formatear_cuit(cuit_clean)} en memoria"
 
         # B) Coincidencia por nombre en catálogo o memoria
         if not proveedor_final:
             nombre_cand = extraccion.proveedor_fudo_match or extraccion.razon_social
             prov_cat, puntaje_cat = self.catalogo.proveedor_catalogo(nombre_cand)
-            if prov_cat and puntaje_cat >= 0.88:
+            if prov_cat and puntaje_cat >= 0.88 and normalizar_texto(prov_cat) not in excluidos_norm:
                 proveedor_final = prov_cat
                 motivo_proveedor = f"Catálogo Fudo ({puntaje_cat:.0%})"
-                # Buscar si tenemos datos habituales de este proveedor del catálogo
                 mem_cat = self.memoria.buscar_por_nombre(prov_cat)
-                if mem_cat:
-                    categoria_final = mem_cat["categoria_habitual"] or ""
-                    caja_final = mem_cat["caja_habitual"] or ""
-                    medio_pago_final = mem_cat["medio_pago_habitual"] or ""
-                    proveedor_id_asoc = mem_cat["id"]
+                _cargar_habitos_mem(mem_cat)
 
-        # C) Comprobantes sin nombre / remitos / presupuestos: Memoria por Huella
+        # C) Comprobantes sin nombre / remitos / presupuestos: Memoria por Huella (respetando exclusiones)
         es_sin_nombre = (not extraccion.tiene_nombre_emisor) or (not proveedor_final and not extraccion.razon_social)
         if not proveedor_final or es_sin_nombre:
             senales = senales_de(extraccion, cuit_clean)
             todas_senales = self.memoria.todas_las_senales()
-            candidatos_huella = rankear(senales, todas_senales, top=3)
+            candidatos_huella = rankear(
+                senales,
+                todas_senales,
+                top=3,
+                excluir_nombres=set(res_reg_id.proveedores_excluidos),
+            )
 
             if candidatos_huella:
                 mejor = candidatos_huella[0]
                 if mejor.puntaje >= self.cfg.umbral_huella_alto:
-                    # Coincidencia fuerte por huella (teléfono, alias, etc.)
                     proveedor_final = mejor.nombre
                     proveedor_id_asoc = mejor.proveedor_id
                     motivo_proveedor = f"Huella {mejor.puntaje:.0%} ({'; '.join(mejor.razones[:2])})"
-                    mem_huella = self.memoria.obtener(mejor.proveedor_id)
-                    if mem_huella:
-                        categoria_final = mem_huella["categoria_habitual"] or ""
-                        caja_final = mem_huella["caja_habitual"] or ""
-                        medio_pago_final = mem_huella["medio_pago_habitual"] or ""
+                    _cargar_habitos_mem(self.memoria.obtener(mejor.proveedor_id))
                 elif mejor.puntaje >= self.cfg.umbral_huella_gris:
-                    # Zona gris: se sugiere el mejor pero se envía a revisión
                     proveedor_final = mejor.nombre
                     proveedor_id_asoc = mejor.proveedor_id
                     motivo_proveedor = f"Sugerido por huella ({mejor.puntaje:.0%})"
+                    mem_gris = self.memoria.obtener(mejor.proveedor_id)
+                    if mem_gris:
+                        es_prov_recurrente = (mem_gris.get("frecuencia_esperada") or "ninguna").lower() != "ninguna"
                 else:
                     proveedor_final = self.cfg.proveedor_desconocido
                     motivo_proveedor = "Proveedor sin nombre ni huella conocida"
             else:
-                proveedor_final = extraccion.razon_social or self.cfg.proveedor_desconocido
-                motivo_proveedor = "Nuevo proveedor sin señales previas"
+                razon_cand = extraccion.razon_social
+                if razon_cand and normalizar_texto(razon_cand) not in excluidos_norm:
+                    proveedor_final = razon_cand
+                    motivo_proveedor = "Nuevo proveedor sin señales previas"
+                else:
+                    proveedor_final = self.cfg.proveedor_desconocido
+                    motivo_proveedor = "Proveedor excluido por regla o sin señales"
 
         # Categoría fallback
         if not categoria_final:
             cat_sug, _ = self.catalogo.categoria_valida(extraccion.categoria_fudo_sugerida)
             categoria_final = cat_sug or "Compras y proveedores"
 
-        # Medio de pago fallback (si es cuenta corriente y no hay medio explícito, sugerir Cta. Cte.)
+        # Medio de pago fallback
         medio_ticket = normalizar_medio_pago(extraccion.medio_pago_impreso, self.catalogo.medios_pago)
         if medio_ticket:
             medio_pago_final = medio_ticket
@@ -326,7 +536,7 @@ class RouterTickets:
         elif not medio_pago_final:
             medio_pago_final = "Efectivo"
 
-        # Comentario (Artículos detallados)
+        # Comentario base
         partes_articulos = []
         for art in extraccion.articulos:
             txt = art.descripcion.strip()
@@ -336,10 +546,7 @@ class RouterTickets:
                 txt = f"{txt} (${art.importe:,.2f})"
             partes_articulos.append(txt)
 
-        detalle_str = ", ".join(partes_articulos)
-        if not detalle_str:
-            detalle_str = extraccion.razon_social or "Comprobante de compra"
-
+        detalle_str = ", ".join(partes_articulos) or extraccion.razon_social or "Comprobante de compra"
         prefijo_comentario = ""
         if estrategia_usada == "OCR_OFFLINE":
             prefijo_comentario = "[REVISAR - OCR LOCAL] "
@@ -347,8 +554,40 @@ class RouterTickets:
             prefijo_comentario = "[FALLBACK OPENAI] "
         elif "Huella" in motivo_proveedor:
             prefijo_comentario = f"[{motivo_proveedor}] "
-
         comentario_final = f"{prefijo_comentario}{detalle_str}"
+
+        # 4.5 Reglas Fase B (pasada 1: políticas de fecha / descarte / overrides previos)
+        ctx_regla_b1 = contexto_desde_extraccion(
+            extraccion,
+            archivo=ruta.name,
+            proveedor=proveedor_final,
+            categoria=categoria_final,
+            caja=caja_final,
+            medio_pago=medio_pago_final,
+            tiene_qr=bool(datos_qr),
+            monto=monto_float,
+            comentario=comentario_final,
+        )
+        res_reg_b1 = evaluar_reglas_fase_carga(ctx_lote.reglas_activas, ctx_regla_b1)
+        if res_reg_b1.descartar:
+            return ResultadoProcesamiento(
+                archivo=ruta,
+                hash_sha256=h,
+                estado="DESCARTADO",
+                estrategia=estrategia_usada or "REGLA_DESCARTE",
+                motivos=[res_reg_b1.motivo_descarte],
+                extraccion=extraccion,
+                notas_automatizacion=notas_auto + res_reg_b1.notas,
+                reglas_aplicadas=reglas_aplicadas + res_reg_b1.reglas_aplicadas,
+            )
+
+        politica_fecha = next(iter(res_reg_b1.politicas_fecha), None)
+        if "forzar_exif" in res_reg_b1.politicas_fecha:
+            politica_fecha = "forzar_exif"
+        elif "usar_exif_si_falta" in res_reg_b1.politicas_fecha:
+            politica_fecha = "usar_exif_si_falta"
+        elif "ignorar_antiguedad" in res_reg_b1.politicas_fecha:
+            politica_fecha = "ignorar_antiguedad"
 
         # 5. Validaciones determinísticas
         alertas: List[str] = []
@@ -360,12 +599,88 @@ class RouterTickets:
         elif extraccion.tipo_documento in (TipoDocumento.factura_electronica, TipoDocumento.tique_fiscal):
             alertas.append("Comprobante fiscal sin CUIT de emisor legible")
 
-        # B) Fecha
-        fecha_obj = parsear_fecha(extraccion.fecha_emision)
-        alerta_fecha = validar_fecha(fecha_obj, self.cfg.max_dias_antiguedad)
-        if alerta_fecha:
-            alertas.append(alerta_fecha)
-        fecha_str = formatear_fecha_fudo(fecha_obj) if fecha_obj else date.today().strftime("%d-%m-%Y")
+        # B) Fecha + Correlatividad histórica y del lote
+        fecha_raw_obj = parsear_fecha(extraccion.fecha_emision)
+        max_dias = int(params.get("max_dias_antiguedad", self.cfg.max_dias_antiguedad))
+        autocorregir_ddmm = bool(params.get("autocorregir_ddmm", self.cfg.autocorregir_ddmm))
+
+        hoy_ref = date.today()
+        desde_hist = (hoy_ref - timedelta(days=max_dias + 7)).isoformat()
+        cub_global_str = self.memoria.fechas_cubiertas(desde_iso=desde_hist).keys()
+        cub_global = {f for f in (parsear_fecha(s) for s in cub_global_str) if f is not None}
+
+        cub_prov: Set[date] = set()
+        if proveedor_final and proveedor_final != self.cfg.proveedor_desconocido:
+            cub_prov_str = self.memoria.fechas_cubiertas(
+                desde_iso=desde_hist,
+                proveedor_id=proveedor_id_asoc,
+                proveedor_nombre=proveedor_final,
+            ).keys()
+            cub_prov = {f for f in (parsear_fecha(s) for s in cub_prov_str) if f is not None}
+
+        res_fecha = evaluar_fecha_comprobante(
+            fecha_extraida=fecha_raw_obj,
+            tiene_qr=bool(datos_qr),
+            pistas_archivo=pistas_archivo,
+            fechas_cubiertas_global=cub_global,
+            fechas_cubiertas_proveedor=cub_prov,
+            es_proveedor_recurrente=es_prov_recurrente,
+            dias_excepcion=ctx_lote.dias_excepcion,
+            fechas_lote=ctx_lote.fechas_lote,
+            fechas_lote_proveedor=ctx_lote.fechas_lote_de_proveedor(proveedor_id_asoc, proveedor_final),
+            politica_fecha=politica_fecha,
+            max_dias=max_dias,
+            autocorregir_ddmm=autocorregir_ddmm,
+            hoy=hoy_ref,
+        )
+        fecha_obj = res_fecha.fecha_final
+        fecha_str = formatear_fecha_fudo(fecha_obj) if fecha_obj else hoy_ref.strftime("%d-%m-%Y")
+        fecha_orig_str = formatear_fecha_fudo(res_fecha.fecha_original) if res_fecha.fecha_original else None
+        if res_fecha.alertas:
+            alertas.extend(res_fecha.alertas)
+        if res_fecha.notas_log:
+            notas_auto.extend(res_fecha.notas_log)
+
+        # Reglas Fase B (pasada 2 con fecha resuelta para soportar dia_semana / fecha)
+        ctx_regla_b2 = contexto_desde_extraccion(
+            extraccion,
+            archivo=ruta.name,
+            proveedor=proveedor_final,
+            categoria=categoria_final,
+            caja=caja_final,
+            medio_pago=medio_pago_final,
+            tiene_qr=bool(datos_qr),
+            fecha_str=fecha_str,
+            monto=monto_float,
+            comentario=comentario_final,
+        )
+        res_reg_b = evaluar_reglas_fase_carga(ctx_lote.reglas_activas, ctx_regla_b2)
+        if res_reg_b.descartar:
+            return ResultadoProcesamiento(
+                archivo=ruta,
+                hash_sha256=h,
+                estado="DESCARTADO",
+                estrategia=estrategia_usada or "REGLA_DESCARTE",
+                motivos=[res_reg_b.motivo_descarte],
+                extraccion=extraccion,
+                notas_automatizacion=notas_auto + res_reg_b.notas,
+                reglas_aplicadas=reglas_aplicadas + res_reg_b.reglas_aplicadas,
+            )
+        for reg_nom in res_reg_b.reglas_aplicadas:
+            if reg_nom not in reglas_aplicadas:
+                reglas_aplicadas.append(reg_nom)
+        for nota_b in res_reg_b.notas:
+            if nota_b not in notas_auto:
+                notas_auto.append(nota_b)
+
+        if res_reg_b.categoria:
+            categoria_final = res_reg_b.categoria
+        if res_reg_b.caja:
+            caja_final = res_reg_b.caja
+        if res_reg_b.medio_pago:
+            medio_pago_final = res_reg_b.medio_pago
+        if res_reg_b.motivos_revisar:
+            alertas.extend(res_reg_b.motivos_revisar)
 
         # C) Monto, saldos anteriores y coherencia tributaria de ítems
         if info_saldo.alertas:
@@ -376,19 +691,43 @@ class RouterTickets:
             alertas.append(info_imp.alerta)
 
         # D) Tipo de comprobante
-        tipo_comp = extraccion.tipo_comprobante or "Factura B"
+        tipo_comp = res_reg_b.tipo_comprobante or extraccion.tipo_comprobante or "Factura B"
         if tipo_comp not in self.catalogo.tipos_comprobante:
             tipo_comp = "Factura B"
 
         num_comp = extraccion.numero_comprobante or ""
         num_norm = normalizar_numero_comprobante(num_comp)
 
-        # E) Duplicado fiscal (mismo CUIT + tipo + número)
+        # E) Duplicado fiscal exacto (BD + lote) y duplicado probable
         dup_fiscal = self.memoria.duplicado_fiscal(cuit_clean, tipo_comp, num_norm)
         if dup_fiscal:
             alertas.append(f"Duplicado fiscal de {dup_fiscal} (CUIT {cuit_clean} {tipo_comp} {num_comp})")
+        else:
+            dup_lote_fis = verificar_duplicado_en_lote_exacto(
+                h, cuit_clean, tipo_comp, num_norm, ctx_lote.registros_lote
+            )
+            if dup_lote_fis:
+                alertas.append(dup_lote_fis.motivo)
 
-        # F) Proveedor sin identificar o con huella de baja confianza (si no fue fijado manualmente)
+        duplicado_probable: Optional[InfoDuplicado] = None
+        if not res_reg_b.permitir_duplicado_probable:
+            duplicado_probable = verificar_duplicado_probable(
+                memoria=self.memoria,
+                registros_lote=ctx_lote.registros_lote,
+                hash_actual=h,
+                proveedor_id=proveedor_id_asoc,
+                proveedor_nombre=proveedor_final,
+                fecha_iso=formatear_fecha_iso(fecha_obj),
+                monto=monto_float,
+                numero_norm=num_norm,
+                tol_abs=float(params.get("duplicado_tol_monto_abs", self.cfg.duplicado_tol_monto_abs)),
+                tol_pct=float(params.get("duplicado_tol_monto_pct", self.cfg.duplicado_tol_monto_pct)),
+                ventana_dias=int(params.get("duplicado_ventana_dias", self.cfg.duplicado_ventana_dias)),
+            )
+            if duplicado_probable:
+                alertas.append(duplicado_probable.motivo)
+
+        # F) Proveedor sin identificar o con huella de baja confianza
         if not (proveedor_fijado and proveedor_fijado.strip()):
             if proveedor_final == self.cfg.proveedor_desconocido:
                 alertas.append("Proveedor no identificado (requiere asignación manual)")
@@ -400,9 +739,10 @@ class RouterTickets:
         if getattr(extraccion, "legibilidad", None) == "mala":
             alertas.append("Legibilidad mala del comprobante (verificar datos extraídos)")
 
-        # Si había advertencias en el QR (ej: es Nota de Crédito)
         if datos_qr and datos_qr.advertencias:
             alertas.extend(datos_qr.advertencias)
+
+        fecha_pago_val = None if "fecha_pago_vacia" in res_reg_b.politicas_fecha else fecha_str
 
         # 6. Construir las 11 columnas de Fudo
         fila_gastos = {
@@ -415,7 +755,7 @@ class RouterTickets:
             "numero_comprobante": num_comp,
             "medio_pago": medio_pago_final,
             "caja": caja_final,
-            "fecha_pago": fecha_str,
+            "fecha_pago": fecha_pago_val,
             "fecha_vencimiento": None,
         }
 
@@ -485,11 +825,24 @@ class RouterTickets:
             impuestos_detalle=info_imp.detalle_dict,
             resumen_impuestos=info_imp.resumen_texto,
             fila_impuestos=fila_impuestos,
+            fecha_original=fecha_orig_str,
+            fecha_origen=res_fecha.origen,
+            candidatos_fecha=res_fecha.candidatos,
+            notas_automatizacion=notas_auto,
+            reglas_aplicadas=reglas_aplicadas,
+            duplicado_probable=duplicado_probable,
+            proveedores_excluidos=res_reg_id.proveedores_excluidos,
         )
 
         # Si el pop-up interactivo está esperando revisar este ticket, diferir escritura en BD hasta que el usuario decida
         if not (deferir_si_revisar and estado_final == "REVISAR"):
-            self._persistir(res, lote_id=lote_id, confirmado=False, guardar_en_memoria=True)
+            self._persistir(
+                res,
+                lote_id=lote_id,
+                confirmado=False,
+                guardar_en_memoria=True,
+                contexto_lote=ctx_lote,
+            )
 
         return res
 
@@ -500,6 +853,7 @@ class RouterTickets:
         confirmado: bool = False,
         guardar_en_memoria: bool = True,
         articulos_override: Optional[List[Any]] = None,
+        contexto_lote: Optional[ContextoLote] = None,
     ) -> None:
         fila = res.fila_gastos or {}
         ext = res.extraccion
@@ -516,7 +870,6 @@ class RouterTickets:
         num_norm = normalizar_numero_comprobante(num_comp)
         prov_id_asoc = res.proveedor_id_asociado
 
-        # Guardar automáticamente en memoria si corresponde y el proveedor es válido
         if guardar_en_memoria and (cuit_clean or (proveedor_final and proveedor_final != self.cfg.proveedor_desconocido)):
             if prov_id_asoc:
                 prev = self.memoria.obtener(prov_id_asoc)
@@ -549,7 +902,6 @@ class RouterTickets:
 
         res.proveedor_id_asociado = prov_id_asoc
 
-        # Guardar artículos en el histórico de precios
         arts_a_guardar = articulos_override if articulos_override is not None else (ext.articulos if ext else [])
         if arts_a_guardar:
             self.memoria.guardar_articulos(
@@ -563,8 +915,8 @@ class RouterTickets:
                 archivo=res.archivo.name,
             )
 
-        # Registrar comprobante en la base para recordar duplicados futuros y auditar saldos/impuestos
         imp_det_json = json.dumps(res.impuestos_detalle, ensure_ascii=False) if res.impuestos_detalle else None
+        reglas_json = json.dumps(res.reglas_aplicadas, ensure_ascii=False) if res.reglas_aplicadas else None
         self.memoria.registrar_comprobante(
             h=res.hash_sha256,
             cuit=cuit_clean,
@@ -580,13 +932,46 @@ class RouterTickets:
             subtotal_neto=res.subtotal_neto,
             impuestos_total=res.impuestos_total if res.impuestos_total > 0 else None,
             impuestos_detalle=imp_det_json,
+            fecha_original=res.fecha_original,
+            fecha_origen=res.fecha_origen,
+            reglas_aplicadas=reglas_json,
+            categoria=categoria_final,
+            medio_pago=medio_pago_final,
+            caja=caja_final,
+            comentario=fila.get("comentario"),
+            proveedor_nombre=proveedor_final,
         )
         res.persistido = True
 
-    def persistir_borrador(self, res: ResultadoProcesamiento, lote_id: str) -> ResultadoProcesamiento:
+        if contexto_lote is not None:
+            contexto_lote.registrar_en_lote(
+                hash_sha256=res.hash_sha256,
+                cuit=cuit_clean,
+                tipo=tipo_comp,
+                numero_norm=num_norm,
+                numero_comprobante=num_comp,
+                fecha_obj=parsear_fecha(fecha_str),
+                monto=monto_float,
+                archivo=res.archivo.name,
+                proveedor_id=prov_id_asoc,
+                proveedor_nombre=proveedor_final,
+            )
+
+    def persistir_borrador(
+        self,
+        res: ResultadoProcesamiento,
+        lote_id: str,
+        contexto_lote: Optional[ContextoLote] = None,
+    ) -> ResultadoProcesamiento:
         """Persiste un resultado diferido sin marcarlo como confirmado (cuando el usuario omite el pop-up)."""
         if not res.persistido and res.fila_gastos is not None:
-            self._persistir(res, lote_id=lote_id, confirmado=False, guardar_en_memoria=True)
+            self._persistir(
+                res,
+                lote_id=lote_id,
+                confirmado=False,
+                guardar_en_memoria=True,
+                contexto_lote=contexto_lote,
+            )
         return res
 
     def aplicar_correccion_y_persistir(
@@ -595,6 +980,7 @@ class RouterTickets:
         correcciones: Dict[str, Any],
         lote_id: str,
         recordar_en_memoria: bool = True,
+        contexto_lote: Optional[ContextoLote] = None,
     ) -> ResultadoProcesamiento:
         """Aplica correcciones del pop-up interactivo, aprende en memoria.db y marca el ticket como OK."""
         fila = dict(res.fila_gastos or {})
@@ -616,6 +1002,8 @@ class RouterTickets:
 
         fecha_raw = correcciones.get("fecha") or fila.get("fecha") or date.today().strftime("%d-%m-%Y")
         fecha_str = formatear_fecha_fudo(fecha_raw) or date.today().strftime("%d-%m-%Y")
+        if fecha_str != fila.get("fecha"):
+            res.fecha_origen = "confirmada_usuario"
 
         monto_raw = correcciones.get("monto") if correcciones.get("monto") is not None else fila.get("monto", 0.0)
         try:
@@ -627,7 +1015,6 @@ class RouterTickets:
             correcciones.get("comentario") if correcciones.get("comentario") is not None else comentario_anterior
         ).strip()
 
-        # CUIT corregido o heredado si es válido
         cuit_corr = solo_digitos(correcciones.get("cuit")) if correcciones.get("cuit") is not None else ""
         cuit_ext = solo_digitos(res.extraccion.cuit_emisor) if res.extraccion else ""
         cuit_final = cuit_corr if cuit_valido(cuit_corr) else (cuit_ext if cuit_valido(cuit_ext) else None)
@@ -643,6 +1030,7 @@ class RouterTickets:
         if "saldo_actual" in correcciones:
             res.saldo_actual = correcciones["saldo_actual"]
 
+        fecha_pago_val = None if fila.get("fecha_pago") is None and "fecha_pago" in fila else fecha_str
         res.fila_gastos = {
             "fecha": fecha_str,
             "monto": monto_float,
@@ -653,7 +1041,7 @@ class RouterTickets:
             "numero_comprobante": num_comp,
             "medio_pago": medio_pago,
             "caja": caja,
-            "fecha_pago": fecha_str,
+            "fecha_pago": fecha_pago_val,
             "fecha_vencimiento": fila.get("fecha_vencimiento"),
         }
         if res.fila_impuestos is not None:
@@ -683,5 +1071,6 @@ class RouterTickets:
             confirmado=recordar_en_memoria,
             guardar_en_memoria=recordar_en_memoria,
             articulos_override=articulos_override,
+            contexto_lote=contexto_lote,
         )
         return res

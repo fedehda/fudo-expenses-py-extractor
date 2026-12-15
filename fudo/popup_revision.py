@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from PIL import Image, ImageTk
 
 from .catalogo import CatalogoFudo
+from .dialogo_reglas import DialogoEditorRegla, prefill_desde_resultado
 from .huella import senales_de
 from .imagen import abrir_imagen
 from .memoria import Memoria
@@ -76,6 +77,7 @@ class DialogoRevisionComprobante(tk.Toplevel):
         total_lote: int,
         catalogo: CatalogoFudo,
         memoria: Memoria,
+        on_regla_creada: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent)
         self.res = res
@@ -84,6 +86,7 @@ class DialogoRevisionComprobante(tk.Toplevel):
         self.total_lote = total_lote
         self.catalogo = catalogo
         self.memoria = memoria
+        self.on_regla_creada = on_regla_creada
         self.decision = DecisionRevision(accion="omitir")
 
         self.title(f"Revisión en Vivo ({indice}/{total_lote}) — {self.ruta_archivo.name}")
@@ -184,6 +187,14 @@ class DialogoRevisionComprobante(tk.Toplevel):
         )
         btn_omitir_todo.pack(side="left", padx=4)
 
+        btn_regla = ttk.Button(
+            footer,
+            text="⚡ Crear regla...",
+            style="Action.TButton",
+            command=self._on_crear_regla,
+        )
+        btn_regla.pack(side="left", padx=8)
+
         btn_conf = ttk.Button(
             footer,
             text="Confirmar y Guardar (Ctrl+Enter)",
@@ -254,6 +265,45 @@ class DialogoRevisionComprobante(tk.Toplevel):
         ext = self.res.extraccion
 
         row_idx = 0
+
+        # A0) Tarjeta de Posible Duplicado (si existe)
+        dup = getattr(self.res, "duplicado_probable", None)
+        if dup is not None:
+            card_dup = tk.LabelFrame(
+                form,
+                text=" ⚠ Posible Comprobante Duplicado ",
+                bg="#FDEDEC",
+                fg="#922B21",
+                font=("Segoe UI", 9, "bold"),
+                padx=8,
+                pady=6,
+            )
+            card_dup.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+            row_idx += 1
+
+            det_dup = (
+                f"Coincide con '{dup.archivo_previo}' ({dup.origen}):\n"
+                f"Proveedor: {dup.proveedor_previo or '-'} | Fecha: {dup.fecha_previa or '-'} | "
+                f"Monto: ${float(dup.monto_previo or 0.0):,.2f}"
+            )
+            if dup.numero_previo:
+                det_dup += f" | Nro: {dup.numero_previo}"
+            tk.Label(
+                card_dup,
+                text=det_dup,
+                bg="#FDEDEC",
+                fg="#78281F",
+                font=("Segoe UI", 8),
+                justify="left",
+                wraplength=460,
+            ).pack(anchor="w", pady=(0, 6))
+
+            ttk.Button(
+                card_dup,
+                text="🗑 Descartar (es duplicado)",
+                style="Action.TButton",
+                command=self._on_descartar_duplicado,
+            ).pack(anchor="w")
 
         # A) Tarjeta condicional de Saldo Anterior / Cuenta Corriente
         self.var_saldo_ant = tk.StringVar(
@@ -370,6 +420,27 @@ class DialogoRevisionComprobante(tk.Toplevel):
         self.var_fecha = tk.StringVar(value=str(fila.get("fecha", "")))
         ttk.Entry(form, textvariable=self.var_fecha, width=20).grid(row=row_idx, column=1, sticky="w", padx=6, pady=4)
         row_idx += 1
+
+        cands_fecha = getattr(self.res, "candidatos_fecha", None) or []
+        if cands_fecha:
+            card_fec = tk.LabelFrame(
+                form,
+                text=" Fechas Sugeridas (Correlatividad / Foto / DD-MM) ",
+                bg="#FEF9E7",
+                fg="#7D6608",
+                font=("Segoe UI", 8, "bold"),
+                padx=6,
+                pady=4,
+            )
+            card_fec.grid(row=row_idx, column=1, sticky="ew", padx=6, pady=(0, 6))
+            row_idx += 1
+            for cand in cands_fecha[:4]:
+                ttk.Button(
+                    card_fec,
+                    text=cand.etiqueta_ui,
+                    style="Action.TButton",
+                    command=lambda f=cand.fecha_fudo: self.var_fecha.set(f),
+                ).pack(anchor="w", fill="x", pady=1)
 
         ttk.Label(form, text="Tipo Comprobante:").grid(row=row_idx, column=0, sticky="w", pady=4)
         self.var_tipo = tk.StringVar(value=str(fila.get("tipo_comprobante", "Factura B")))
@@ -665,6 +736,38 @@ class DialogoRevisionComprobante(tk.Toplevel):
         self.decision = DecisionRevision(accion="descartar")
         self.destroy()
 
+    def _on_descartar_duplicado(self):
+        self.decision = DecisionRevision(accion="descartar")
+        self.destroy()
+
+    def _on_crear_regla(self):
+        fila = self.res.fila_gastos or {}
+        prov_actual = self.var_proveedor.get().strip()
+        prov_orig = (fila.get("proveedor") or "").strip()
+        tpl = prefill_desde_resultado(
+            self.res,
+            proveedor_actual=prov_actual,
+            proveedor_anterior=prov_orig if prov_orig != prov_actual else None,
+        )
+
+        def _guardada(_rid: int):
+            if self.on_regla_creada:
+                self.on_regla_creada()
+            messagebox.showinfo(
+                "Regla guardada",
+                "La regla ya quedó activa y se aplicará automáticamente a los próximos comprobantes del lote.",
+                parent=self,
+            )
+
+        dlg = DialogoEditorRegla(
+            self,
+            self.catalogo,
+            self.memoria,
+            regla_inicial=tpl,
+            on_guardada=_guardada,
+        )
+        self.wait_window(dlg)
+
 
 def mostrar_dialogo_revision(
     parent: tk.Misc,
@@ -674,6 +777,7 @@ def mostrar_dialogo_revision(
     total_lote: int,
     catalogo: CatalogoFudo,
     memoria: Memoria,
+    on_regla_creada: Optional[Callable[[], None]] = None,
 ) -> DecisionRevision:
     """Abre el diálogo modal de revisión y devuelve la decisión del usuario."""
     dlg = DialogoRevisionComprobante(
@@ -684,6 +788,7 @@ def mostrar_dialogo_revision(
         total_lote=total_lote,
         catalogo=catalogo,
         memoria=memoria,
+        on_regla_creada=on_regla_creada,
     )
     parent.wait_window(dlg)
     return dlg.decision

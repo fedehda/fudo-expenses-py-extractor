@@ -136,9 +136,21 @@ def puntuar(ticket: Senales, guardadas: Senales) -> Tuple[float, List[str]]:
     return round(1 - restante, 3), razones
 
 
-def rankear(ticket: Senales, memoria: Dict[int, Tuple[str, Senales]], top: int = 3) -> List[Candidato]:
+def rankear(
+    ticket: Senales,
+    memoria: Dict[int, Tuple[str, Senales]],
+    top: int = 3,
+    excluir_nombres: Optional[Set[str]] = None,
+    excluir_ids: Optional[Set[int]] = None,
+) -> List[Candidato]:
+    excluir_norm = {normalizar_texto(n) for n in (excluir_nombres or set()) if normalizar_texto(n)}
+    ids_excl = set(excluir_ids or set())
     candidatos = []
     for pid, (nombre, guardadas) in memoria.items():
+        if pid in ids_excl:
+            continue
+        if excluir_norm and normalizar_texto(nombre) in excluir_norm:
+            continue
         p, razones = puntuar(ticket, guardadas)
         if p > 0:
             candidatos.append(Candidato(pid, nombre, p, razones))

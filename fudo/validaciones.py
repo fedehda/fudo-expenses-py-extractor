@@ -52,6 +52,18 @@ def formatear_fecha_fudo(valor: object) -> str:
     return str(valor).strip()
 
 
+def formatear_fecha_iso(valor: object) -> Optional[str]:
+    """Devuelve la fecha en formato 'YYYY-MM-DD' para ordenamiento e índices SQLite, o None."""
+    if not valor:
+        return None
+    if isinstance(valor, (datetime, date)):
+        return valor.strftime("%Y-%m-%d")
+    d = parsear_fecha(str(valor))
+    if d:
+        return d.strftime("%Y-%m-%d")
+    return None
+
+
 def validar_fecha(f: Optional[date], max_dias: int, hoy: Optional[date] = None) -> Optional[str]:
     """Devuelve el motivo de revisión o None si la fecha es razonable."""
     hoy = hoy or date.today()

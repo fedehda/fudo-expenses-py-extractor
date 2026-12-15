@@ -33,7 +33,7 @@ from fudo.excel import GestorExcel, aprender_de_excel
 from fudo.extractores import MotorIA
 from fudo.memoria import Memoria
 from fudo.ocr_offline import easyocr_disponible
-from fudo.router import RouterTickets
+from fudo.router import RouterTickets, crear_contexto_lote, resumen_correlatividad_lote
 
 
 def main():
@@ -207,6 +207,7 @@ def main():
     print("-" * 65)
 
     router = RouterTickets(catalogo=catalogo, memoria=memoria, motor_ia=motor_ia)
+    contexto_lote = crear_contexto_lote(memoria, archivos=archivos, cfg=Config)
 
     filas_gastos = []
     filas_revisar = []
@@ -222,10 +223,19 @@ def main():
     for idx, arch in enumerate(archivos, start=1):
         print(f"[{idx}/{len(archivos)}] Analizando: {arch.name}...")
         try:
-            res = router.procesar(arch, lote_id=lote_id, proveedor_fijado=args.proveedor)
+            res = router.procesar(
+                arch,
+                lote_id=lote_id,
+                proveedor_fijado=args.proveedor,
+                contexto_lote=contexto_lote,
+            )
 
             if res.estado == "DUPLICADO":
-                print(f"    [!] Omitido: {res.motivos[0]}")
+                print(f"    [!] Omitido (duplicado): {res.motivos[0]}")
+                continue
+
+            if res.estado == "DESCARTADO":
+                print(f"    [-] Descartado por regla: {res.motivos[0] if res.motivos else ''}")
                 continue
 
             if res.estado == "PENDIENTE":
@@ -251,7 +261,7 @@ def main():
                 )
 
                 if not res.persistido:
-                    router.persistir_borrador(res, lote_id=lote_id)
+                    router.persistir_borrador(res, lote_id=lote_id, contexto_lote=contexto_lote)
 
                 if res.fila_impuestos:
                     filas_impuestos.append(res.fila_impuestos)
@@ -260,6 +270,9 @@ def main():
                 prov_str = res.fila_gastos.get("proveedor", "")
                 cat_str = res.fila_gastos.get("categoria", "")
                 print(f"    {tag_estado} ({res.estrategia}) | {prov_str} | {cat_str} | ${monto:,.2f}")
+                if res.notas_automatizacion:
+                    for nota in res.notas_automatizacion:
+                        print(f"      Auto: {nota}")
                 if res.motivos:
                     print(f"      Alertas: {'; '.join(res.motivos)}")
 
@@ -301,6 +314,20 @@ def main():
     print(f"[*] Monto total acumulado:            ${total_monto:,.2f}")
     print(f"[*] Archivo Fudo generado:           {salida_excel.name}")
     print(f"    Ruta:                            {salida_excel}")
+
+    res_corr, huecos_rec = resumen_correlatividad_lote(memoria, contexto_lote)
+    if res_corr:
+        print(
+            f"[*] Correlatividad ({res_corr.desde.strftime('%d-%m')} al {res_corr.hasta.strftime('%d-%m')}): "
+            f"{len(res_corr.dias_cubiertos)} cubiertos | "
+            f"{len(res_corr.dias_excepcion)} francos/excepciones | "
+            f"{len(res_corr.huecos)} huecos ({res_corr.cobertura_pct:.0f}%)"
+        )
+        if res_corr.huecos:
+            print("    Huecos sin cubrir:               " + ", ".join(h.strftime("%d-%m-%Y") for h in res_corr.huecos))
+    if huecos_rec:
+        for p_nom, h_dias in huecos_rec:
+            print(f"    [!] Proveedor diario '{p_nom}' sin ticket en: " + ", ".join(d.strftime("%d-%m-%Y") for d in h_dias))
 
     # Archivar / Renombrar los comprobantes procesados con éxito
     if not args.no_archive:

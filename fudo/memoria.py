@@ -1,10 +1,12 @@
-"""Memoria persistente (SQLite): proveedores, señales de huella, comprobantes y pendientes."""
+"""Memoria persistente (SQLite): proveedores, señales de huella, comprobantes, reglas, excepciones y pendientes."""
+import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .config import Config
 from .huella import Senales
 from .precios import (
     ItemHistorico,
@@ -13,7 +15,14 @@ from .precios import (
     inferir_precio_unitario,
     normalizar_producto,
 )
-from .validaciones import cuit_valido, normalizar_texto, solo_digitos
+from .validaciones import (
+    cuit_valido,
+    formatear_fecha_fudo,
+    formatear_fecha_iso,
+    normalizar_texto,
+    parsear_fecha,
+    solo_digitos,
+)
 
 
 class Memoria:
@@ -48,6 +57,8 @@ class Memoria:
             columnas = {r["name"] for r in c.execute("PRAGMA table_info(proveedores_memoria)")}
             if "confirmado" not in columnas:
                 c.execute("ALTER TABLE proveedores_memoria ADD COLUMN confirmado INTEGER DEFAULT 0")
+            if "frecuencia_esperada" not in columnas:
+                c.execute("ALTER TABLE proveedores_memoria ADD COLUMN frecuencia_esperada TEXT DEFAULT 'ninguna'")
             c.execute("""
                 CREATE TABLE IF NOT EXISTS senales_proveedor (
                     proveedor_id INTEGER NOT NULL,
@@ -71,17 +82,27 @@ class Memoria:
                     creado TIMESTAMP
                 )""")
             cols_comp = {r["name"] for r in c.execute("PRAGMA table_info(comprobantes)")}
-            if "saldo_anterior" not in cols_comp:
-                c.execute("ALTER TABLE comprobantes ADD COLUMN saldo_anterior REAL")
-            if "saldo_actual" not in cols_comp:
-                c.execute("ALTER TABLE comprobantes ADD COLUMN saldo_actual REAL")
-            if "subtotal_neto" not in cols_comp:
-                c.execute("ALTER TABLE comprobantes ADD COLUMN subtotal_neto REAL")
-            if "impuestos_total" not in cols_comp:
-                c.execute("ALTER TABLE comprobantes ADD COLUMN impuestos_total REAL")
-            if "impuestos_detalle" not in cols_comp:
-                c.execute("ALTER TABLE comprobantes ADD COLUMN impuestos_detalle TEXT")
+            for col_def in (
+                ("saldo_anterior", "REAL"),
+                ("saldo_actual", "REAL"),
+                ("subtotal_neto", "REAL"),
+                ("impuestos_total", "REAL"),
+                ("impuestos_detalle", "TEXT"),
+                ("fecha_iso", "TEXT"),
+                ("fecha_original", "TEXT"),
+                ("fecha_origen", "TEXT"),
+                ("reglas_aplicadas", "TEXT"),
+                ("categoria", "TEXT"),
+                ("medio_pago", "TEXT"),
+                ("caja", "TEXT"),
+                ("comentario", "TEXT"),
+                ("proveedor_nombre", "TEXT"),
+            ):
+                if col_def[0] not in cols_comp:
+                    c.execute(f"ALTER TABLE comprobantes ADD COLUMN {col_def[0]} {col_def[1]}")
             c.execute("CREATE INDEX IF NOT EXISTS idx_comp_fiscal ON comprobantes(cuit, tipo, numero_norm)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_comp_fecha_iso ON comprobantes(fecha_iso)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_comp_prov_fecha ON comprobantes(proveedor_id, fecha_iso)")
             c.execute("""
                 CREATE TABLE IF NOT EXISTS pendientes (
                     hash TEXT PRIMARY KEY,
@@ -112,10 +133,60 @@ class Memoria:
             cols_art = {r["name"] for r in c.execute("PRAGMA table_info(articulos_historico)")}
             if "impuestos" not in cols_art:
                 c.execute("ALTER TABLE articulos_historico ADD COLUMN impuestos REAL DEFAULT 0")
+            if "fecha_iso" not in cols_art:
+                c.execute("ALTER TABLE articulos_historico ADD COLUMN fecha_iso TEXT")
             c.execute("CREATE INDEX IF NOT EXISTS idx_art_prod_norm ON articulos_historico(producto_normalizado)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_art_prov ON articulos_historico(proveedor_nombre)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_art_fecha ON articulos_historico(fecha)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_art_fecha_iso ON articulos_historico(fecha_iso)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_art_hash ON articulos_historico(comprobante_hash)")
+
+            # Nuevas tablas: excepciones de calendario, reglas de negocio y configuración operativa
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS dias_excepcion (
+                    fecha_iso TEXT PRIMARY KEY,
+                    tipo TEXT NOT NULL,
+                    nota TEXT,
+                    creado TIMESTAMP
+                )""")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS reglas_negocio (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nombre TEXT NOT NULL,
+                    activa INTEGER DEFAULT 1,
+                    prioridad INTEGER DEFAULT 100,
+                    operador_si TEXT DEFAULT 'AND',
+                    condiciones_si TEXT NOT NULL,
+                    operador_excepto TEXT DEFAULT 'OR',
+                    condiciones_excepto TEXT DEFAULT '[]',
+                    acciones_entonces TEXT NOT NULL,
+                    acciones_sino TEXT DEFAULT '[]',
+                    creado TIMESTAMP,
+                    actualizado TIMESTAMP
+                )""")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS configuracion_app (
+                    clave TEXT PRIMARY KEY,
+                    valor TEXT,
+                    actualizado TIMESTAMP
+                )""")
+
+            # Backfill idempotente de fecha_iso para registros históricos existentes
+            rows_c = c.execute(
+                "SELECT hash, fecha FROM comprobantes WHERE fecha_iso IS NULL AND fecha IS NOT NULL"
+            ).fetchall()
+            for r in rows_c:
+                iso = formatear_fecha_iso(r["fecha"])
+                if iso:
+                    c.execute("UPDATE comprobantes SET fecha_iso = ? WHERE hash = ?", (iso, r["hash"]))
+
+            rows_a = c.execute(
+                "SELECT id, fecha FROM articulos_historico WHERE fecha_iso IS NULL AND fecha IS NOT NULL"
+            ).fetchall()
+            for r in rows_a:
+                iso = formatear_fecha_iso(r["fecha"])
+                if iso:
+                    c.execute("UPDATE articulos_historico SET fecha_iso = ? WHERE id = ?", (iso, r["id"]))
 
     # ------------------------------------------------------------------ proveedores
     def obtener(self, pid: int) -> Optional[Dict[str, Any]]:
@@ -143,11 +214,13 @@ class Memoria:
 
     def guardar_proveedor(self, *, cuit: Optional[str], razon_social: Optional[str], proveedor_fudo: Optional[str],
                           categoria: Optional[str], caja: Optional[str], medio_pago: Optional[str],
-                          confirmado: bool = False, pid: Optional[int] = None) -> Optional[int]:
+                          confirmado: bool = False, pid: Optional[int] = None,
+                          frecuencia_esperada: Optional[str] = None) -> Optional[int]:
         """Crea o actualiza un proveedor. Si confirmado=True (viene de --aprender) pisa los habituales."""
         d = solo_digitos(cuit)
         d = d if cuit_valido(d) else None
         ahora = datetime.now().isoformat(timespec="seconds")
+        frec = frecuencia_esperada.strip().lower() if frecuencia_esperada else None
         existente = (self.obtener(pid) if pid else None) or (self.buscar_por_cuit(d) if d else None) \
             or self.buscar_por_nombre(proveedor_fudo) or self.buscar_por_nombre(razon_social)
         with self._conn() as c:
@@ -157,22 +230,26 @@ class Memoria:
                         cuit = COALESCE(?, cuit), razon_social = COALESCE(?, razon_social),
                         proveedor_fudo = COALESCE(?, proveedor_fudo), categoria_habitual = COALESCE(?, categoria_habitual),
                         caja_habitual = COALESCE(?, caja_habitual), medio_pago_habitual = COALESCE(?, medio_pago_habitual),
+                        frecuencia_esperada = COALESCE(?, frecuencia_esperada),
                         confirmado = 1, ultima_actualizacion = ? WHERE id = ?""",
-                              (d, razon_social, proveedor_fudo, categoria, caja, medio_pago, ahora, existente["id"]))
+                              (d, razon_social, proveedor_fudo, categoria, caja, medio_pago, frec, ahora, existente["id"]))
                 else:
                     c.execute("""UPDATE proveedores_memoria SET
                         cuit = COALESCE(cuit, ?), razon_social = COALESCE(razon_social, ?),
                         proveedor_fudo = COALESCE(proveedor_fudo, ?), categoria_habitual = COALESCE(categoria_habitual, ?),
                         caja_habitual = COALESCE(caja_habitual, ?), medio_pago_habitual = COALESCE(medio_pago_habitual, ?),
+                        frecuencia_esperada = COALESCE(frecuencia_esperada, ?),
                         ultima_actualizacion = ? WHERE id = ?""",
-                              (d, razon_social, proveedor_fudo, categoria, caja, medio_pago, ahora, existente["id"]))
+                              (d, razon_social, proveedor_fudo, categoria, caja, medio_pago, frec, ahora, existente["id"]))
                 return existente["id"]
             if not (d or proveedor_fudo or razon_social):
                 return None
             cur = c.execute("""INSERT INTO proveedores_memoria
-                (cuit, razon_social, proveedor_fudo, categoria_habitual, caja_habitual, medio_pago_habitual, confirmado, ultima_actualizacion)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (d, razon_social, proveedor_fudo, categoria, caja, medio_pago, int(confirmado), ahora))
+                (cuit, razon_social, proveedor_fudo, categoria_habitual, caja_habitual, medio_pago_habitual,
+                 frecuencia_esperada, confirmado, ultima_actualizacion)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (d, razon_social, proveedor_fudo, categoria, caja, medio_pago,
+                             frec or "ninguna", int(confirmado), ahora))
             return cur.lastrowid
 
     # ------------------------------------------------------------------ señales
@@ -264,7 +341,9 @@ class Memoria:
 
     def duplicado_fiscal(self, cuit: Optional[str], tipo: Optional[str], numero_norm: str) -> Optional[str]:
         d = solo_digitos(cuit)
-        if len(d) != 11 or not numero_norm or "-" not in numero_norm:
+        if len(d) != 11 or not numero_norm:
+            return None
+        if "-" not in numero_norm and len(solo_digitos(numero_norm)) < 4:
             return None
         with self._conn() as c:
             r = c.execute("SELECT archivo FROM comprobantes WHERE cuit = ? AND tipo = ? AND numero_norm = ?",
@@ -291,16 +370,27 @@ class Memoria:
                               saldo_actual: Optional[float] = None,
                               subtotal_neto: Optional[float] = None,
                               impuestos_total: Optional[float] = None,
-                              impuestos_detalle: Optional[str] = None):
+                              impuestos_detalle: Optional[str] = None,
+                              fecha_original: Optional[str] = None,
+                              fecha_origen: Optional[str] = None,
+                              reglas_aplicadas: Optional[str] = None,
+                              categoria: Optional[str] = None,
+                              medio_pago: Optional[str] = None,
+                              caja: Optional[str] = None,
+                              comentario: Optional[str] = None,
+                              proveedor_nombre: Optional[str] = None):
         d = solo_digitos(cuit)
+        fecha_iso = formatear_fecha_iso(fecha)
         with self._conn() as c:
             c.execute("""INSERT OR REPLACE INTO comprobantes
-                (hash, cuit, tipo, numero_norm, fecha, monto, archivo, lote, proveedor_id, creado,
-                 saldo_anterior, saldo_actual, subtotal_neto, impuestos_total, impuestos_detalle)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                      (h, d if len(d) == 11 else None, tipo, numero_norm, fecha, monto, archivo, lote,
+                (hash, cuit, tipo, numero_norm, fecha, fecha_iso, monto, archivo, lote, proveedor_id, creado,
+                 saldo_anterior, saldo_actual, subtotal_neto, impuestos_total, impuestos_detalle,
+                 fecha_original, fecha_origen, reglas_aplicadas, categoria, medio_pago, caja, comentario, proveedor_nombre)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                      (h, d if len(d) == 11 else None, tipo, numero_norm, fecha, fecha_iso, monto, archivo, lote,
                        proveedor_id, datetime.now().isoformat(timespec="seconds"),
-                       saldo_anterior, saldo_actual, subtotal_neto, impuestos_total, impuestos_detalle))
+                       saldo_anterior, saldo_actual, subtotal_neto, impuestos_total, impuestos_detalle,
+                       fecha_original, fecha_origen, reglas_aplicadas, categoria, medio_pago, caja, comentario, proveedor_nombre))
             c.execute("DELETE FROM pendientes WHERE hash = ?", (h,))
 
     # ------------------------------------------------------------------ cola de pendientes
@@ -325,6 +415,7 @@ class Memoria:
                           archivo: Optional[str] = None) -> int:
         if not articulos or not comprobante_hash:
             return 0
+        fecha_iso = formatear_fecha_iso(fecha)
         with self._conn() as c:
             c.execute("DELETE FROM articulos_historico WHERE comprobante_hash = ?", (comprobante_hash,))
             guardados = 0
@@ -355,14 +446,14 @@ class Memoria:
 
                 c.execute("""
                     INSERT INTO articulos_historico (
-                        comprobante_hash, fecha, proveedor_id, proveedor_nombre,
+                        comprobante_hash, fecha, fecha_iso, proveedor_id, proveedor_nombre,
                         producto_original, producto_normalizado, cantidad_texto,
                         cantidad_numerica, unidad_medida, precio_unitario,
                         importe_total, impuestos, tipo_comprobante, numero_comprobante,
                         archivo, creado
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
-                    comprobante_hash, fecha, proveedor_id, proveedor_nombre or "Sin identificar",
+                    comprobante_hash, fecha, fecha_iso, proveedor_id, proveedor_nombre or "Sin identificar",
                     desc.strip(), prod_norm, cant_txt, cant_num, unidad,
                     p_unit_final, imp, imp_trib_val, tipo_comprobante, numero_comprobante,
                     archivo, ahora
@@ -449,6 +540,7 @@ class Memoria:
             p_unit_final = inferir_precio_unitario(imp, cant_n, p_unit)
             prov = proveedor_nombre if proveedor_nombre is not None else row["proveedor_nombre"]
             fec = fecha if fecha is not None else row["fecha"]
+            fec_iso = formatear_fecha_iso(fec)
 
             c.execute("""
                 UPDATE articulos_historico
@@ -461,9 +553,10 @@ class Memoria:
                     importe_total = ?,
                     impuestos = ?,
                     proveedor_nombre = ?,
-                    fecha = ?
+                    fecha = ?,
+                    fecha_iso = ?
                 WHERE id = ?
-            """, (orig, prod_norm, cant_t, cant_n, unid, p_unit_final, imp, imp_trib, prov, fec, articulo_id))
+            """, (orig, prod_norm, cant_t, cant_n, unid, p_unit_final, imp, imp_trib, prov, fec, fec_iso, articulo_id))
             return True
 
     def eliminar_articulo_historico(self, articulo_id: int) -> bool:
@@ -526,7 +619,7 @@ class Memoria:
         if filtro_proveedor and filtro_proveedor.strip() and filtro_proveedor != "Todos":
             query += " AND proveedor_nombre = ?"
             params.append(filtro_proveedor.strip())
-        query += " ORDER BY fecha DESC, id DESC LIMIT ?"
+        query += " ORDER BY COALESCE(fecha_iso, fecha) DESC, id DESC LIMIT ?"
         params.append(limite)
 
         with self._conn() as c:
@@ -575,7 +668,7 @@ class Memoria:
             rows = c.execute("""
                 SELECT * FROM articulos_historico
                 WHERE producto_normalizado = ?
-                ORDER BY fecha DESC, id DESC
+                ORDER BY COALESCE(fecha_iso, fecha) DESC, id DESC
             """, (producto_normalizado,)).fetchall()
             return [
                 ItemHistorico(
@@ -610,3 +703,410 @@ class Memoria:
                 ORDER BY proveedor_nombre ASC
             """).fetchall()
             return [r["proveedor_nombre"] for r in rows]
+
+    # ------------------------------------------------------------------ historial, calendario y excepciones
+    def listar_comprobantes(
+        self,
+        desde_iso: Optional[str] = None,
+        hasta_iso: Optional[str] = None,
+        proveedor_id: Optional[int] = None,
+        proveedor_nombre: Optional[str] = None,
+        limite: int = 500,
+    ) -> List[Dict[str, Any]]:
+        """Lista comprobantes ordenados cronológicamente (incluyendo nombre de proveedor)."""
+        query = """
+            SELECT c.*,
+                   COALESCE(
+                       NULLIF(c.proveedor_nombre, ''),
+                       NULLIF(p.proveedor_fudo, ''),
+                       NULLIF(p.razon_social, ''),
+                       'Sin identificar'
+                   ) AS proveedor_display,
+                   COALESCE(p.frecuencia_esperada, 'ninguna') AS frecuencia_esperada
+            FROM comprobantes c
+            LEFT JOIN proveedores_memoria p ON p.id = c.proveedor_id
+            WHERE 1=1
+        """
+        params: List[Any] = []
+        if desde_iso:
+            query += " AND COALESCE(c.fecha_iso, '') >= ?"
+            params.append(desde_iso)
+        if hasta_iso:
+            query += " AND COALESCE(c.fecha_iso, '') <= ?"
+            params.append(hasta_iso)
+        if proveedor_id is not None:
+            query += " AND c.proveedor_id = ?"
+            params.append(proveedor_id)
+
+        query += " ORDER BY COALESCE(c.fecha_iso, c.fecha) DESC, c.creado DESC LIMIT ?"
+        params.append(limite)
+
+        with self._conn() as c:
+            rows = [dict(r) for r in c.execute(query, params).fetchall()]
+
+        if proveedor_nombre and proveedor_nombre.strip() and proveedor_nombre != "Todos":
+            obj = normalizar_texto(proveedor_nombre)
+            rows = [
+                r for r in rows
+                if normalizar_texto(r.get("proveedor_display")) == obj
+                or normalizar_texto(r.get("proveedor_nombre")) == obj
+            ]
+        for r in rows:
+            if not r.get("fecha_iso") and r.get("fecha"):
+                r["fecha_iso"] = formatear_fecha_iso(r["fecha"])
+        return rows
+
+    def actualizar_comprobante(
+        self,
+        h: str,
+        *,
+        fecha: Optional[str] = None,
+        monto: Optional[float] = None,
+        proveedor_nombre: Optional[str] = None,
+        proveedor_id: Optional[int] = None,
+        tipo: Optional[str] = None,
+        numero_norm: Optional[str] = None,
+        categoria: Optional[str] = None,
+        medio_pago: Optional[str] = None,
+        caja: Optional[str] = None,
+        comentario: Optional[str] = None,
+        fecha_origen: str = "manual",
+    ) -> bool:
+        """Actualiza un comprobante en historial y sincroniza fecha/proveedor en articulos_historico."""
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM comprobantes WHERE hash = ?", (h,)).fetchone()
+            if not row:
+                return False
+
+            nuevo_fecha = formatear_fecha_fudo(fecha) if fecha else row["fecha"]
+            nuevo_fecha_iso = formatear_fecha_iso(nuevo_fecha) if nuevo_fecha else row["fecha_iso"]
+            nuevo_monto = round(float(monto), 2) if monto is not None else row["monto"]
+            nuevo_tipo = tipo if tipo is not None else row["tipo"]
+            nuevo_nro = numero_norm if numero_norm is not None else row["numero_norm"]
+            nuevo_prov_id = proveedor_id if proveedor_id is not None else row["proveedor_id"]
+            nuevo_prov_nom = proveedor_nombre if proveedor_nombre is not None else (
+                row["proveedor_nombre"] if "proveedor_nombre" in row.keys() else None
+            )
+            nuevo_cat = categoria if categoria is not None else (
+                row["categoria"] if "categoria" in row.keys() else None
+            )
+            nuevo_mp = medio_pago if medio_pago is not None else (
+                row["medio_pago"] if "medio_pago" in row.keys() else None
+            )
+            nuevo_caja = caja if caja is not None else (
+                row["caja"] if "caja" in row.keys() else None
+            )
+            nuevo_com = comentario if comentario is not None else (
+                row["comentario"] if "comentario" in row.keys() else None
+            )
+            fecha_orig_prev = (
+                row["fecha_original"] if "fecha_original" in row.keys() and row["fecha_original"] else row["fecha_iso"]
+            )
+
+            c.execute("""
+                UPDATE comprobantes
+                SET fecha = ?, fecha_iso = ?, monto = ?, tipo = ?, numero_norm = ?,
+                    proveedor_id = ?, proveedor_nombre = ?, categoria = ?, medio_pago = ?,
+                    caja = ?, comentario = ?, fecha_original = ?, fecha_origen = ?
+                WHERE hash = ?
+            """, (
+                nuevo_fecha, nuevo_fecha_iso, nuevo_monto, nuevo_tipo, nuevo_nro,
+                nuevo_prov_id, nuevo_prov_nom, nuevo_cat, nuevo_mp, nuevo_caja, nuevo_com,
+                fecha_orig_prev, fecha_origen, h,
+            ))
+
+            # Sincronizar articulos_historico vinculados a este comprobante
+            c.execute("""
+                UPDATE articulos_historico
+                SET fecha = COALESCE(?, fecha),
+                    fecha_iso = COALESCE(?, fecha_iso),
+                    proveedor_id = COALESCE(?, proveedor_id),
+                    proveedor_nombre = COALESCE(?, proveedor_nombre),
+                    tipo_comprobante = COALESCE(?, tipo_comprobante)
+                WHERE comprobante_hash = ?
+            """, (nuevo_fecha, nuevo_fecha_iso, nuevo_prov_id, nuevo_prov_nom, nuevo_tipo, h))
+            return True
+
+    def eliminar_comprobante(self, h: str) -> bool:
+        """Elimina un comprobante y sus artículos asociados del historial."""
+        if not h:
+            return False
+        with self._conn() as c:
+            c.execute("DELETE FROM articulos_historico WHERE comprobante_hash = ?", (h,))
+            cur = c.execute("DELETE FROM comprobantes WHERE hash = ?", (h,))
+            return cur.rowcount > 0
+
+    def fechas_cubiertas(
+        self,
+        desde_iso: Optional[str] = None,
+        hasta_iso: Optional[str] = None,
+        proveedor_id: Optional[int] = None,
+        proveedor_nombre: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Devuelve un diccionario por fecha_iso ('YYYY-MM-DD') con conteo, monto total y comprobantes."""
+        comps = self.listar_comprobantes(
+            desde_iso=desde_iso,
+            hasta_iso=hasta_iso,
+            proveedor_id=proveedor_id,
+            proveedor_nombre=proveedor_nombre,
+            limite=5000,
+        )
+        res: Dict[str, Dict[str, Any]] = {}
+        for comp in comps:
+            f_iso = comp.get("fecha_iso") or formatear_fecha_iso(comp.get("fecha"))
+            if not f_iso:
+                continue
+            bucket = res.setdefault(f_iso, {"cantidad": 0, "monto_total": 0.0, "comprobantes": []})
+            bucket["cantidad"] += 1
+            bucket["monto_total"] = round(bucket["monto_total"] + float(comp.get("monto") or 0.0), 2)
+            bucket["comprobantes"].append(comp)
+        return res
+
+    # ------------------------------------------------------------------ días de excepción (francos)
+    def marcar_dia_excepcion(self, fecha_iso: str, tipo: str = "franco", nota: str = "") -> bool:
+        f_iso = formatear_fecha_iso(fecha_iso) or str(fecha_iso).strip()[:10]
+        if not f_iso or len(f_iso) != 10:
+            return False
+        ahora = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as c:
+            c.execute("""
+                INSERT INTO dias_excepcion (fecha_iso, tipo, nota, creado)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(fecha_iso) DO UPDATE SET
+                    tipo = excluded.tipo,
+                    nota = excluded.nota,
+                    creado = excluded.creado
+            """, (f_iso, (tipo or "franco").strip().lower(), (nota or "").strip(), ahora))
+            return True
+
+    def quitar_dia_excepcion(self, fecha_iso: str) -> bool:
+        f_iso = formatear_fecha_iso(fecha_iso) or str(fecha_iso).strip()[:10]
+        if not f_iso:
+            return False
+        with self._conn() as c:
+            cur = c.execute("DELETE FROM dias_excepcion WHERE fecha_iso = ?", (f_iso,))
+            return cur.rowcount > 0
+
+    def listar_dias_excepcion(
+        self,
+        desde_iso: Optional[str] = None,
+        hasta_iso: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        query = "SELECT * FROM dias_excepcion WHERE 1=1"
+        params: List[Any] = []
+        if desde_iso:
+            query += " AND fecha_iso >= ?"
+            params.append(desde_iso)
+        if hasta_iso:
+            query += " AND fecha_iso <= ?"
+            params.append(hasta_iso)
+        query += " ORDER BY fecha_iso ASC"
+        with self._conn() as c:
+            rows = c.execute(query, params).fetchall()
+            return {r["fecha_iso"]: dict(r) for r in rows}
+
+    # ------------------------------------------------------------------ recurrencia de proveedores
+    def actualizar_frecuencia_proveedor(self, pid: int, frecuencia: str) -> bool:
+        frec = (frecuencia or "ninguna").strip().lower()
+        if frec not in {"ninguna", "diario", "semanal", "quincenal", "mensual"}:
+            frec = "ninguna"
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE proveedores_memoria SET frecuencia_esperada = ?, ultima_actualizacion = ? WHERE id = ?",
+                (frec, datetime.now().isoformat(timespec="seconds"), pid),
+            )
+            return cur.rowcount > 0
+
+    def listar_proveedores_recurrentes(self) -> List[Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("""
+                SELECT * FROM proveedores_memoria
+                WHERE frecuencia_esperada IS NOT NULL AND frecuencia_esperada != 'ninguna'
+                ORDER BY proveedor_fudo ASC, razon_social ASC
+            """).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------ duplicados probables
+    def buscar_duplicados_probables(
+        self,
+        *,
+        proveedor_id: Optional[int] = None,
+        proveedor_nombre: Optional[str] = None,
+        fecha_iso: Optional[str] = None,
+        monto: float = 0.0,
+        numero_norm: str = "",
+        tol_abs: float = 10.0,
+        tol_pct: float = 1.0,
+        ventana_dias: int = 1,
+        excluir_hash: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Busca comprobantes con mismo proveedor, fecha cercana (±ventana) y monto similar."""
+        f_obj = parsear_fecha(fecha_iso)
+        if not f_obj or monto <= 0:
+            return []
+        if not proveedor_id and (not proveedor_nombre or proveedor_nombre.strip() in ("", "Sin identificar")):
+            return []
+
+        desde = (f_obj - timedelta(days=max(0, int(ventana_dias)))).isoformat()
+        hasta = (f_obj + timedelta(days=max(0, int(ventana_dias)))).isoformat()
+        tol_monto = max(float(tol_abs), abs(float(monto)) * float(tol_pct) / 100.0)
+
+        candidatos = self.listar_comprobantes(desde_iso=desde, hasta_iso=hasta, limite=500)
+        obj_nombre = normalizar_texto(proveedor_nombre) if proveedor_nombre else ""
+        encontrados: List[Dict[str, Any]] = []
+
+        for comp in candidatos:
+            if excluir_hash and comp.get("hash") == excluir_hash:
+                continue
+            c_monto = float(comp.get("monto") or 0.0)
+            if abs(c_monto - float(monto)) > tol_monto:
+                continue
+
+            coincide_prov = False
+            if proveedor_id is not None and comp.get("proveedor_id") == proveedor_id:
+                coincide_prov = True
+            elif obj_nombre:
+                if obj_nombre in (
+                    normalizar_texto(comp.get("proveedor_display")),
+                    normalizar_texto(comp.get("proveedor_nombre")),
+                ):
+                    coincide_prov = True
+            if not coincide_prov:
+                continue
+
+            # Excepción inteligente: si ambos tienen número de comprobante válido y son distintos, NO es duplicado
+            c_num = (comp.get("numero_norm") or "").strip()
+            n_act = (numero_norm or "").strip()
+            if c_num and n_act and c_num != n_act:
+                continue
+
+            encontrados.append(comp)
+        return encontrados
+
+    # ------------------------------------------------------------------ reglas de negocio y configuración app
+    def listar_reglas(self, solo_activas: bool = False) -> List[Dict[str, Any]]:
+        query = "SELECT * FROM reglas_negocio"
+        if solo_activas:
+            query += " WHERE activa = 1"
+        query += " ORDER BY prioridad ASC, id ASC"
+        with self._conn() as c:
+            rows = c.execute(query).fetchall()
+            res = []
+            for r in rows:
+                d = dict(r)
+                for k in ("condiciones_si", "condiciones_excepto", "acciones_entonces", "acciones_sino"):
+                    raw = d.get(k) or "[]"
+                    try:
+                        d[k] = json.loads(raw) if isinstance(raw, str) else raw
+                    except Exception:
+                        d[k] = []
+                d["activa"] = bool(d.get("activa", 1))
+                res.append(d)
+            return res
+
+    def guardar_regla(self, datos: Dict[str, Any]) -> int:
+        ahora = datetime.now().isoformat(timespec="seconds")
+        regla_id = datos.get("id")
+        nombre = str(datos.get("nombre") or "Regla sin nombre").strip()
+        activa = 1 if datos.get("activa", True) else 0
+        prioridad = int(datos.get("prioridad") if datos.get("prioridad") is not None else 100)
+        op_si = str(datos.get("operador_si") or "AND").upper()
+        op_exc = str(datos.get("operador_excepto") or "OR").upper()
+
+        def _dump(v):
+            return v if isinstance(v, str) else json.dumps(v or [], ensure_ascii=False)
+
+        c_si = _dump(datos.get("condiciones_si", []))
+        c_exc = _dump(datos.get("condiciones_excepto", []))
+        a_ent = _dump(datos.get("acciones_entonces", []))
+        a_sino = _dump(datos.get("acciones_sino", []))
+
+        with self._conn() as c:
+            if regla_id:
+                c.execute("""
+                    UPDATE reglas_negocio
+                    SET nombre = ?, activa = ?, prioridad = ?,
+                        operador_si = ?, condiciones_si = ?,
+                        operador_excepto = ?, condiciones_excepto = ?,
+                        acciones_entonces = ?, acciones_sino = ?,
+                        actualizado = ?
+                    WHERE id = ?
+                """, (nombre, activa, prioridad, op_si, c_si, op_exc, c_exc, a_ent, a_sino, ahora, int(regla_id)))
+                return int(regla_id)
+            cur = c.execute("""
+                INSERT INTO reglas_negocio (
+                    nombre, activa, prioridad, operador_si, condiciones_si,
+                    operador_excepto, condiciones_excepto, acciones_entonces, acciones_sino,
+                    creado, actualizado
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (nombre, activa, prioridad, op_si, c_si, op_exc, c_exc, a_ent, a_sino, ahora, ahora))
+            return int(cur.lastrowid)
+
+    def eliminar_regla(self, regla_id: int) -> bool:
+        with self._conn() as c:
+            cur = c.execute("DELETE FROM reglas_negocio WHERE id = ?", (int(regla_id),))
+            return cur.rowcount > 0
+
+    def toggle_regla(self, regla_id: int, activa: bool) -> bool:
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE reglas_negocio SET activa = ?, actualizado = ? WHERE id = ?",
+                (1 if activa else 0, datetime.now().isoformat(timespec="seconds"), int(regla_id)),
+            )
+            return cur.rowcount > 0
+
+    def reordenar_prioridad_regla(self, regla_id: int, nueva_prioridad: int) -> bool:
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE reglas_negocio SET prioridad = ?, actualizado = ? WHERE id = ?",
+                (int(nueva_prioridad), datetime.now().isoformat(timespec="seconds"), int(regla_id)),
+            )
+            return cur.rowcount > 0
+
+    def obtener_config_app(self, clave: str, defecto: Optional[str] = None) -> Optional[str]:
+        with self._conn() as c:
+            r = c.execute("SELECT valor FROM configuracion_app WHERE clave = ?", (clave,)).fetchone()
+            return r["valor"] if r and r["valor"] is not None else defecto
+
+    def guardar_config_app(self, clave: str, valor: Any) -> None:
+        ahora = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as c:
+            c.execute("""
+                INSERT INTO configuracion_app (clave, valor, actualizado)
+                VALUES (?, ?, ?)
+                ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor, actualizado = excluded.actualizado
+            """, (str(clave), str(valor), ahora))
+
+    def cargar_parametros_operativos(self, cfg: type[Config] = Config) -> Dict[str, Any]:
+        """Devuelve parámetros globales combinando defaults de Config (.env) con overrides en BD."""
+        def _get_int(clave: str, default: int) -> int:
+            v = self.obtener_config_app(clave)
+            if v is None:
+                return default
+            try:
+                return int(float(v))
+            except ValueError:
+                return default
+
+        def _get_float(clave: str, default: float) -> float:
+            v = self.obtener_config_app(clave)
+            if v is None:
+                return default
+            try:
+                return float(v)
+            except ValueError:
+                return default
+
+        def _get_bool(clave: str, default: bool) -> bool:
+            v = self.obtener_config_app(clave)
+            if v is None:
+                return default
+            return str(v).strip().lower() in {"1", "true", "si", "sí", "yes"}
+
+        return {
+            "max_dias_antiguedad": _get_int("max_dias_antiguedad", cfg.max_dias_antiguedad),
+            "autocorregir_ddmm": _get_bool("autocorregir_ddmm", cfg.autocorregir_ddmm),
+            "duplicado_tol_monto_pct": _get_float("duplicado_tol_monto_pct", cfg.duplicado_tol_monto_pct),
+            "duplicado_tol_monto_abs": _get_float("duplicado_tol_monto_abs", cfg.duplicado_tol_monto_abs),
+            "duplicado_ventana_dias": _get_int("duplicado_ventana_dias", cfg.duplicado_ventana_dias),
+        }

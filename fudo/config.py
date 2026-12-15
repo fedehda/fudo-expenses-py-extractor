@@ -55,7 +55,11 @@ class Config:
     gemini_model_respaldo = os.getenv("GEMINI_MODEL_RESPALDO", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
     openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 
-    max_dias_antiguedad = _int_env("MAX_DIAS_ANTIGUEDAD", 60)
+    max_dias_antiguedad = _int_env("MAX_DIAS_ANTIGUEDAD", 21)
+    autocorregir_ddmm = _bool_env("AUTOCORREGIR_DDMM", True)
+    duplicado_tol_monto_pct = float(os.getenv("DUPLICADO_TOL_MONTO_PCT", "1.0") or 1.0)
+    duplicado_tol_monto_abs = float(os.getenv("DUPLICADO_TOL_MONTO_ABS", "10.0") or 10.0)
+    duplicado_ventana_dias = _int_env("DUPLICADO_VENTANA_DIAS", 1)
     pausa_entre_tickets = float(os.getenv("PAUSA_ENTRE_TICKETS", "1.5") or 1.5)
 
     # EasyOCR opcional (carpeta ocr_offline/ instalada con instalar_ocr_offline.bat)
