@@ -209,6 +209,52 @@ class Memoria:
             r = c.execute("SELECT * FROM proveedores_memoria WHERE cuit = ?", (d,)).fetchone()
             return dict(r) if r else None
 
+    @staticmethod
+    def _distancia_cuit(a: str, b: str) -> int:
+        if len(a) == len(b):
+            return sum(1 for x, y in zip(a, b) if x != y)
+        # Levenshtein corto para 10..12 dígitos
+        la, lb = len(a), len(b)
+        dp = list(range(lb + 1))
+        for i in range(1, la + 1):
+            prev, dp[0] = dp[0], i
+            for j in range(1, lb + 1):
+                cur = dp[j]
+                cost = 0 if a[i - 1] == b[j - 1] else 1
+                dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+                prev = cur
+        return dp[lb]
+
+    def buscar_por_cuit_aproximado(
+        self,
+        cuit: Optional[str],
+        max_distancia: int = 2,
+    ) -> Optional[Tuple[Dict[str, Any], int]]:
+        """Busca un proveedor cuyo CUIT válido difiera en <= `max_distancia` dígitos (sin ambigüedad)."""
+        d = solo_digitos(cuit)
+        if len(d) < 9 or len(d) > 13:
+            return None
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT * FROM proveedores_memoria WHERE cuit IS NOT NULL AND cuit != ''"
+            ).fetchall()
+        candidatos: List[Tuple[Dict[str, Any], int]] = []
+        for r in rows:
+            c_mem = solo_digitos(r["cuit"])
+            if len(c_mem) != 11:
+                continue
+            dist = self._distancia_cuit(d, c_mem)
+            if dist <= max_distancia:
+                candidatos.append((dict(r), dist))
+        if not candidatos:
+            return None
+        candidatos.sort(key=lambda x: (x[1], -int(x[0].get("confirmado") or 0)))
+        mejor_dist = candidatos[0][1]
+        empatados = [c for c in candidatos if c[1] == mejor_dist]
+        if len(empatados) > 1:
+            return None
+        return candidatos[0]
+
     def buscar_por_nombre(self, nombre: Optional[str]) -> Optional[Dict[str, Any]]:
         objetivo = normalizar_texto(nombre)
         if len(objetivo) < 3:

@@ -442,7 +442,9 @@ class RouterTickets:
         notas_auto.extend(res_reg_id.notas)
 
         # 4. Reconciliación del Proveedor y Memoria por Huella
-        cuit_clean = extraccion.cuit_emisor if cuit_valido(extraccion.cuit_emisor) else None
+        cuit_raw = solo_digitos(extraccion.cuit_emisor)
+        cuit_clean = cuit_raw if cuit_valido(cuit_raw) else None
+        cuit_discrepancia_alerta: Optional[str] = None
         proveedor_final = ""
         categoria_final = ""
         caja_final = ""
@@ -485,7 +487,7 @@ class RouterTickets:
                 if mem_reg:
                     _cargar_habitos_mem(mem_reg)
 
-        # A) Búsqueda por CUIT en memoria
+        # A) Búsqueda por CUIT en memoria (exacto o aproximado ante error OCR)
         if not proveedor_final:
             datos_mem_cuit = self.memoria.buscar_por_cuit(cuit_clean) if cuit_clean else None
             if datos_mem_cuit:
@@ -494,6 +496,21 @@ class RouterTickets:
                     proveedor_final = nom_cuit
                     _cargar_habitos_mem(datos_mem_cuit)
                     motivo_proveedor = f"CUIT {formatear_cuit(cuit_clean)} en memoria"
+            elif cuit_raw and not cuit_clean:
+                aprox = self.memoria.buscar_por_cuit_aproximado(cuit_raw, max_distancia=2)
+                if aprox:
+                    datos_aprox, dist_cuit = aprox
+                    nom_cuit = datos_aprox["proveedor_fudo"] or datos_aprox["razon_social"]
+                    if normalizar_texto(nom_cuit) not in excluidos_norm:
+                        proveedor_final = nom_cuit
+                        _cargar_habitos_mem(datos_aprox)
+                        cuit_clean = solo_digitos(datos_aprox["cuit"])
+                        extraccion.cuit_emisor = cuit_clean
+                        motivo_proveedor = f"CUIT {formatear_cuit(cuit_clean)} en memoria"
+                        notas_auto.append(
+                            f"CUIT corregido desde memoria ({cuit_raw} -> {formatear_cuit(cuit_clean)}, "
+                            f"dif. {dist_cuit} dígito(s))"
+                        )
 
         # B) Coincidencia por nombre en catálogo o memoria
         if not proveedor_final:
@@ -542,6 +559,34 @@ class RouterTickets:
                 else:
                     proveedor_final = self.cfg.proveedor_desconocido
                     motivo_proveedor = "Proveedor excluido por regla o sin señales"
+
+        # Autocompletar o verificar CUIT contra la memoria del proveedor resuelto
+        if proveedor_final and proveedor_final != self.cfg.proveedor_desconocido:
+            mem_prov = (
+                self.memoria.obtener(proveedor_id_asoc)
+                if proveedor_id_asoc
+                else self.memoria.buscar_por_nombre(proveedor_final)
+            )
+            cuit_mem = solo_digitos(mem_prov.get("cuit")) if mem_prov else ""
+            if cuit_valido(cuit_mem):
+                if not cuit_clean:
+                    cuit_clean = cuit_mem
+                    extraccion.cuit_emisor = cuit_mem
+                    if cuit_raw:
+                        notas_auto.append(
+                            f"CUIT autocompletado desde memoria para '{proveedor_final}' "
+                            f"(OCR leyó '{cuit_raw}' -> {formatear_cuit(cuit_mem)})"
+                        )
+                    else:
+                        notas_auto.append(
+                            f"CUIT autocompletado desde memoria para '{proveedor_final}' "
+                            f"({formatear_cuit(cuit_mem)})"
+                        )
+                elif cuit_clean != cuit_mem:
+                    cuit_discrepancia_alerta = (
+                        f"CUIT del ticket ({formatear_cuit(cuit_clean)}) difiere del guardado "
+                        f"para {proveedor_final} ({formatear_cuit(cuit_mem)})"
+                    )
 
         # Categoría fallback
         if not categoria_final:
@@ -611,11 +656,15 @@ class RouterTickets:
         alertas: List[str] = []
 
         # A) CUIT
-        if cuit_clean:
-            if not cuit_valido(cuit_clean):
-                alertas.append(f"CUIT inválido ({cuit_clean})")
-        elif extraccion.tipo_documento in (TipoDocumento.factura_electronica, TipoDocumento.tique_fiscal):
+        if cuit_raw and not cuit_clean:
+            alertas.append(f"CUIT inválido ({extraccion.cuit_emisor})")
+        elif not cuit_clean and extraccion.tipo_documento in (
+            TipoDocumento.factura_electronica,
+            TipoDocumento.tique_fiscal,
+        ):
             alertas.append("Comprobante fiscal sin CUIT de emisor legible")
+        if cuit_discrepancia_alerta:
+            alertas.append(cuit_discrepancia_alerta)
 
         # B) Fecha + Correlatividad histórica y del lote
         fecha_raw_obj = parsear_fecha(extraccion.fecha_emision)
