@@ -1,0 +1,628 @@
+"""Cliente para la API pública de Fudo POS (JSON:API v1alpha1 + Auth JWT) y modo Mock offline."""
+from dataclasses import dataclass, field
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from .actualizador import _crear_ssl_context, _es_error_ssl_cert
+from .config import Config, clave_valida
+
+
+@dataclass
+class ItemFudoStock:
+    """Representación normalizada de un ingrediente o producto de Fudo."""
+    fudo_tipo: str          # "ingredient" | "product"
+    fudo_id: str
+    nombre: str
+    categoria: str = ""
+    unidad: str = "un"
+    stock_actual: float = 0.0
+    costo_actual: float = 0.0
+    precio_venta: float = 0.0
+    control_stock: bool = False
+    activo: bool = True
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ResultadoConexionFudo:
+    ok: bool
+    modo: str               # "real" | "mock" | "sin_credenciales" | "error"
+    mensaje: str
+    categorias_count: int = 0
+
+
+@dataclass
+class ResultadoPatchFudo:
+    ok: bool
+    fudo_tipo: str
+    fudo_id: str
+    estado: str             # "aplicado_api" | "simulado_mock" | "error_permiso" | "error_api"
+    sin_permiso_escritura: bool = False
+    http_status: int = 0
+    mensaje: str = ""
+    respuesta: Dict[str, Any] = field(default_factory=dict)
+
+
+def enmascarar_clave(valor: Optional[str]) -> str:
+    """Devuelve una huella enmascarada segura para UI/logs (nunca expone la clave completa)."""
+    v = str(valor or "").strip()
+    if not clave_valida(v):
+        return "No configurada"
+    if len(v) >= 6:
+        return f"Configurada (••••{v[-4:]})"
+    return "Configurada (••••)"
+
+
+def _es_error_permiso_escritura(status: int) -> bool:
+    return status in (401, 403, 405)
+
+
+def _a_float(valor: Any, default: float = 0.0) -> float:
+    if valor is None or isinstance(valor, bool):
+        return default
+    try:
+        return round(float(valor), 4)
+    except (TypeError, ValueError):
+        return default
+
+
+def _a_bool(valor: Any, default: bool = False) -> bool:
+    if valor is None:
+        return default
+    if isinstance(valor, bool):
+        return valor
+    return str(valor).strip().lower() in {"1", "true", "si", "sí", "yes"}
+
+
+def _http_curl_windows(
+    method: str,
+    url: str,
+    headers: Dict[str, str],
+    body_text: Optional[str],
+    timeout: int,
+) -> Tuple[int, str]:
+    """Contingencia TLS nativa de Windows (Schannel) vía curl.exe si OpenSSL de Python falla."""
+    cmd = [
+        "curl.exe", "-sS", "--ssl-no-revoke",
+        "-X", method.upper(),
+        "--max-time", str(max(5, int(timeout))),
+        "-w", "\n__HTTP_CODE__:%{http_code}",
+    ]
+    for k, v in headers.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    if body_text is not None:
+        cmd.extend(["--data-raw", body_text])
+    cmd.append(url)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=flags,
+    )
+    if proc.returncode != 0 and "__HTTP_CODE__:" not in (proc.stdout or ""):
+        raise RuntimeError((proc.stderr or proc.stdout or f"curl error {proc.returncode}").strip())
+    body, _, code_str = proc.stdout.rpartition("\n__HTTP_CODE__:")
+    return int(code_str.strip() or "0"), body
+
+
+def _request_json(
+    method: str,
+    url: str,
+    headers: Dict[str, str],
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: int = 25,
+) -> Tuple[int, Dict[str, Any], str]:
+    """Ejecuta petición HTTP JSON con SSL certifi y contingencia curl.exe en Windows."""
+    body_text = json.dumps(payload, ensure_ascii=False) if payload is not None else None
+    body_bytes = body_text.encode("utf-8") if body_text is not None else None
+    hdrs = {"Accept": "application/json", **headers}
+    if body_bytes is not None and "Content-Type" not in hdrs:
+        hdrs["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=body_bytes, headers=hdrs, method=method.upper())
+    usar_ssl = url.lower().startswith("https://")
+    ctx = _crear_ssl_context() if usar_ssl else None
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw_text = resp.read().decode("utf-8", errors="replace")
+            status = int(resp.getcode() or 200)
+    except urllib.error.HTTPError as e:
+        raw_text = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        status = int(e.code)
+    except Exception as exc:
+        if usar_ssl and sys.platform == "win32" and _es_error_ssl_cert(exc):
+            status, raw_text = _http_curl_windows(method, url, hdrs, body_text, timeout)
+        else:
+            raise
+
+    try:
+        parsed = json.loads(raw_text) if raw_text.strip() else {}
+        if not isinstance(parsed, dict):
+            parsed = {"data": parsed}
+    except ValueError:
+        parsed = {}
+    return status, parsed, raw_text
+
+
+def _crear_mock_catalogo() -> List[ItemFudoStock]:
+    """Catálogo realista local para pruebas offline sin tocar la API de producción."""
+    return [
+        ItemFudoStock("ingredient", "ing-1", "Harina 000", "Insumos Panadería", "kg", 18.0, 1450.0, 0.0, True),
+        ItemFudoStock("ingredient", "ing-2", "Muzzarella", "Lácteos", "kg", 4.5, 9800.0, 0.0, True),
+        ItemFudoStock("ingredient", "ing-3", "Tomate perita", "Verdulería", "kg", 12.0, 2100.0, 0.0, True),
+        ItemFudoStock("ingredient", "ing-4", "Salsa de tomate", "Almacén", "lts", 2.0, 2400.0, 0.0, True),
+        ItemFudoStock("ingredient", "ing-5", "Jamón cocido", "Fiambres", "kg", 0.0, 11200.0, 0.0, True),
+        ItemFudoStock("ingredient", "ing-6", "Aceite de girasol", "Almacén", "lts", 9.0, 2600.0, 0.0, True),
+        ItemFudoStock("ingredient", "ing-7", "Azúcar", "Almacén", "kg", 10.0, 1200.0, 0.0, False),
+        ItemFudoStock("product", "prod-1", "Coca-Cola 1.5L", "Bebidas", "un", 6.0, 2150.0, 4200.0, True),
+        ItemFudoStock("product", "prod-2", "Agua mineral 500ml", "Bebidas", "un", 24.0, 580.0, 1500.0, True),
+        ItemFudoStock("product", "prod-3", "Cerveza Quilmes 1L", "Bebidas", "un", 3.0, 2400.0, 5200.0, True),
+        ItemFudoStock("product", "prod-4", "Vino Malbec 750ml", "Bebidas", "un", 10.0, 4800.0, 12500.0, True),
+        ItemFudoStock("product", "prod-5", "Sorrentinos de Jamón y Mozzarella", "Pastas Caseras", "un", 0.0, 3200.0, 9500.0, False),
+    ]
+
+
+def _extraer_attr(attrs: Dict[str, Any], *claves: str, default: Any = None) -> Any:
+    for k in claves:
+        if k in attrs and attrs[k] is not None:
+            return attrs[k]
+    return default
+
+
+def _normalizar_item_jsonapi(
+    item: Dict[str, Any],
+    fudo_tipo: str,
+    categorias_map: Dict[str, str],
+) -> Optional[ItemFudoStock]:
+    fid = str(item.get("id") or "").strip()
+    if not fid:
+        return None
+    attrs = item.get("attributes") or {}
+    rels = item.get("relationships") or {}
+    nombre = str(_extraer_attr(attrs, "name", "nombre", default="") or "").strip()
+    if not nombre:
+        return None
+
+    cat_nombre = ""
+    for rel_key in ("productCategory", "product-category", "ingredientCategory", "ingredient-category", "category"):
+        rel_data = (rels.get(rel_key) or {}).get("data")
+        if isinstance(rel_data, dict) and rel_data.get("id") is not None:
+            cat_nombre = categorias_map.get(str(rel_data["id"]), "")
+            if cat_nombre:
+                break
+    if not cat_nombre:
+        cat_nombre = str(_extraer_attr(attrs, "categoryName", "category", default="") or "")
+
+    unidad_raw = _extraer_attr(attrs, "unit", "unity", "measurementUnit", "unidad", default="un")
+    if isinstance(unidad_raw, dict):
+        unidad = str(unidad_raw.get("abbreviation") or unidad_raw.get("name") or "un")
+    else:
+        unidad = str(unidad_raw or "un").strip()
+
+    stock = _a_float(_extraer_attr(attrs, "stock", "stockLevel", "quantity", default=0.0), 0.0)
+    costo = _a_float(_extraer_attr(attrs, "cost", "unitCost", "costo", default=0.0), 0.0)
+    precio = _a_float(_extraer_attr(attrs, "price", "salePrice", "precio", default=0.0), 0.0)
+    control = _a_bool(_extraer_attr(attrs, "stockControl", "stock_control", "enableStockControl", "trackStock"), False)
+    activo = _a_bool(_extraer_attr(attrs, "active", "enabled"), True)
+
+    return ItemFudoStock(
+        fudo_tipo=fudo_tipo,
+        fudo_id=fid,
+        nombre=nombre,
+        categoria=cat_nombre,
+        unidad=unidad,
+        stock_actual=stock,
+        costo_actual=costo,
+        precio_venta=precio,
+        control_stock=control,
+        activo=activo,
+        raw=item,
+    )
+
+
+def actualizar_env_fudo(env_path: Path, valores: Dict[str, Optional[str]]) -> None:
+    """Actualiza solo las claves FUDO_* en .env preservando el resto del archivo."""
+    env_path = Path(env_path)
+    claves_objetivo = {k.strip(): v for k, v in valores.items() if k.strip().startswith("FUDO_")}
+    if not claves_objetivo:
+        return
+
+    lineas: List[str] = []
+    if env_path.exists():
+        lineas = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    encontradas = set()
+    nuevas_lineas: List[str] = []
+    for linea in lineas:
+        m = re.match(r"^\s*([A-Z0-9_]+)\s*=", linea)
+        if m and m.group(1) in claves_objetivo:
+            clave = m.group(1)
+            encontradas.add(clave)
+            val = claves_objetivo[clave]
+            if val is None:
+                nuevas_lineas.append(linea)
+            else:
+                nuevas_lineas.append(f"{clave}={val}")
+        else:
+            nuevas_lineas.append(linea)
+
+    pendientes = [k for k, v in claves_objetivo.items() if k not in encontradas and v is not None]
+    if pendientes:
+        if nuevas_lineas and nuevas_lineas[-1].strip() != "":
+            nuevas_lineas.append("")
+        if not any("API pública de Fudo" in l for l in nuevas_lineas):
+            nuevas_lineas.append("# API pública de Fudo POS (Stock e Inventario)")
+        for k in pendientes:
+            nuevas_lineas.append(f"{k}={claves_objetivo[k]}")
+
+    env_path.write_text("\n".join(nuevas_lineas) + "\n", encoding="utf-8")
+
+
+class ClienteFudoAPI:
+    """Cliente autenticado JWT para consultar y ajustar inventario en Fudo POS."""
+
+    def __init__(
+        self,
+        *,
+        api_key: Optional[str] = None,
+        api_secret: Optional[str] = None,
+        auth_url: Optional[str] = None,
+        api_url: Optional[str] = None,
+        mock_mode: Optional[bool] = None,
+        timeout: int = 25,
+    ):
+        self.api_key = (Config.fudo_api_key if api_key is None else api_key).strip()
+        self.api_secret = (Config.fudo_api_secret if api_secret is None else api_secret).strip()
+        self.auth_url = (Config.fudo_auth_url if auth_url is None else auth_url).strip() or "https://auth.fu.do/api"
+        self.api_url = ((Config.fudo_api_url if api_url is None else api_url).strip() or "https://api.fu.do/v1alpha1").rstrip("/")
+        self.mock_mode = Config.fudo_mock_mode if mock_mode is None else bool(mock_mode)
+        self.timeout = max(5, int(timeout))
+
+        self._token: Optional[str] = None
+        self._token_exp: float = 0.0
+        self._cred_sig: str = ""
+        self._mock_items: List[ItemFudoStock] = _crear_mock_catalogo()
+
+    @property
+    def tiene_credenciales(self) -> bool:
+        return clave_valida(self.api_key) and clave_valida(self.api_secret)
+
+    @property
+    def esta_configurado(self) -> bool:
+        return self.mock_mode or self.tiene_credenciales
+
+    def actualizar_config(
+        self,
+        *,
+        api_key: Optional[str] = None,
+        api_secret: Optional[str] = None,
+        auth_url: Optional[str] = None,
+        api_url: Optional[str] = None,
+        mock_mode: Optional[bool] = None,
+    ) -> None:
+        if api_key is not None:
+            self.api_key = api_key.strip()
+        if api_secret is not None:
+            self.api_secret = api_secret.strip()
+        if auth_url is not None:
+            self.auth_url = auth_url.strip() or "https://auth.fu.do/api"
+        if api_url is not None:
+            self.api_url = (api_url.strip() or "https://api.fu.do/v1alpha1").rstrip("/")
+        if mock_mode is not None:
+            self.mock_mode = bool(mock_mode)
+        self._token = None
+        self._token_exp = 0.0
+        self._cred_sig = ""
+
+    def _firma_credenciales(self) -> str:
+        return f"{len(self.api_key)}:{self.api_key[:3]}:{len(self.api_secret)}:{self.auth_url}:{self.api_url}"
+
+    def obtener_token(self, *, forzar: bool = False) -> str:
+        if self.mock_mode:
+            return "mock_jwt_fudo_token"
+        if not self.tiene_credenciales:
+            raise RuntimeError("Faltan FUDO_API_KEY o FUDO_API_SECRET válidos.")
+
+        ahora = time.time()
+        firma = self._firma_credenciales()
+        if not forzar and self._token and self._cred_sig == firma and self._token_exp > ahora + 60:
+            return self._token
+
+        status, data, raw = _request_json(
+            "POST",
+            self.auth_url,
+            headers={},
+            payload={"apiKey": self.api_key, "apiSecret": self.api_secret},
+            timeout=self.timeout,
+        )
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Error de autenticación Fudo (HTTP {status}): {raw[:200]}")
+        token = str(data.get("token") or "").strip()
+        if not token:
+            raise RuntimeError("Fudo no devolvió un token JWT válido.")
+        exp_raw = data.get("exp")
+        self._token = token
+        self._token_exp = float(exp_raw) if isinstance(exp_raw, (int, float)) else (ahora + 3600)
+        self._cred_sig = firma
+        return token
+
+    def _headers_auth(self) -> Dict[str, str]:
+        return {"Authorization": f"Bearer {self.obtener_token()}"}
+
+    def _get_paginado(self, path: str, *, page_size: int = 250, max_paginas: int = 10) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Consulta un endpoint JSON:API paginado devolviendo (data_items, included_items)."""
+        headers = self._headers_auth()
+        todos_data: List[Dict[str, Any]] = []
+        todos_incl: List[Dict[str, Any]] = []
+        sep = "&" if "?" in path else "?"
+        url_actual: Optional[str] = f"{self.api_url}/{path.lstrip('/')}{sep}page[size]={page_size}"
+
+        for _ in range(max_paginas):
+            if not url_actual:
+                break
+            status, payload, raw = _request_json("GET", url_actual, headers=headers, timeout=self.timeout)
+            if status == 401:
+                # Reintentar una vez renovando JWT
+                headers = {"Authorization": f"Bearer {self.obtener_token(forzar=True)}"}
+                status, payload, raw = _request_json("GET", url_actual, headers=headers, timeout=self.timeout)
+            if status < 200 or status >= 300:
+                raise RuntimeError(f"Fudo API GET {path} devolvió HTTP {status}: {raw[:200]}")
+
+            data = payload.get("data") or []
+            if isinstance(data, dict):
+                todos_data.append(data)
+            elif isinstance(data, list):
+                todos_data.extend(d for d in data if isinstance(d, dict))
+
+            incl = payload.get("included") or []
+            if isinstance(incl, list):
+                todos_incl.extend(i for i in incl if isinstance(i, dict))
+
+            next_link = (payload.get("links") or {}).get("next")
+            if isinstance(next_link, str) and next_link.strip():
+                url_actual = next_link.strip()
+                if url_actual.startswith("/"):
+                    parsed = urllib.parse.urlparse(self.api_url)
+                    url_actual = f"{parsed.scheme}://{parsed.netloc}{url_actual}"
+            else:
+                break
+
+        return todos_data, todos_incl
+
+    def probar_conexion(self) -> ResultadoConexionFudo:
+        if self.mock_mode:
+            cats = self.listar_categorias_producto()
+            return ResultadoConexionFudo(
+                ok=True,
+                modo="mock",
+                mensaje=f"Modo Mock / Demo activo ({len(self._mock_items)} ítems simulados, sin red).",
+                categorias_count=len(cats),
+            )
+        if not self.tiene_credenciales:
+            return ResultadoConexionFudo(
+                ok=False,
+                modo="sin_credenciales",
+                mensaje="Faltan FUDO_API_KEY / FUDO_API_SECRET en .env o activá el Modo Mock.",
+            )
+        try:
+            cats = self.listar_categorias_producto()
+            return ResultadoConexionFudo(
+                ok=True,
+                modo="real",
+                mensaje=f"Conexión exitosa con Fudo API ({len(cats)} categorías de producto detectadas).",
+                categorias_count=len(cats),
+            )
+        except Exception as exc:
+            return ResultadoConexionFudo(
+                ok=False,
+                modo="error",
+                mensaje=f"No se pudo conectar con Fudo API: {exc}",
+            )
+
+    def listar_categorias_producto(self) -> Dict[str, str]:
+        if self.mock_mode:
+            cats = sorted({i.categoria for i in self._mock_items if i.fudo_tipo == "product" and i.categoria})
+            return {f"cat-{idx + 1}": nom for idx, nom in enumerate(cats)}
+        data, _ = self._get_paginado("product-categories", page_size=250)
+        res: Dict[str, str] = {}
+        for c in data:
+            cid = str(c.get("id") or "").strip()
+            nom = str((c.get("attributes") or {}).get("name") or "").strip()
+            if cid and nom:
+                res[cid] = nom
+        return res
+
+    def listar_productos(
+        self,
+        *,
+        solo_con_stock: bool = False,
+        categorias_map: Optional[Dict[str, str]] = None,
+    ) -> List[ItemFudoStock]:
+        if self.mock_mode:
+            items = [i for i in self._mock_items if i.fudo_tipo == "product"]
+            return [i for i in items if i.control_stock] if solo_con_stock else list(items)
+
+        cats = categorias_map if categorias_map is not None else self.listar_categorias_producto()
+        data, incl = self._get_paginado("products?include=productCategory", page_size=500)
+        for obj in incl:
+            if str(obj.get("type") or "").lower() in ("product-category", "productcategory", "productcategories"):
+                oid = str(obj.get("id") or "").strip()
+                onom = str((obj.get("attributes") or {}).get("name") or "").strip()
+                if oid and onom:
+                    cats[oid] = onom
+
+        items: List[ItemFudoStock] = []
+        for raw in data:
+            norm = _normalizar_item_jsonapi(raw, "product", cats)
+            if norm is None:
+                continue
+            if solo_con_stock and not norm.control_stock:
+                continue
+            items.append(norm)
+        return items
+
+    def listar_ingredientes(self, *, solo_con_stock: bool = False) -> List[ItemFudoStock]:
+        if self.mock_mode:
+            items = [i for i in self._mock_items if i.fudo_tipo == "ingredient"]
+            return [i for i in items if i.control_stock] if solo_con_stock else list(items)
+
+        data, incl = self._get_paginado("ingredients", page_size=500)
+        cats: Dict[str, str] = {}
+        for obj in incl:
+            oid = str(obj.get("id") or "").strip()
+            onom = str((obj.get("attributes") or {}).get("name") or "").strip()
+            if oid and onom:
+                cats[oid] = onom
+
+        items: List[ItemFudoStock] = []
+        for raw in data:
+            norm = _normalizar_item_jsonapi(raw, "ingredient", cats)
+            if norm is None:
+                continue
+            if solo_con_stock and not norm.control_stock:
+                continue
+            items.append(norm)
+        return items
+
+    def listar_inventario_completo(self, *, solo_con_stock: bool = False) -> Tuple[List[ItemFudoStock], List[str]]:
+        """Trae ingredientes y productos de Fudo; devuelve (items, advertencias)."""
+        advertencias: List[str] = []
+        items: List[ItemFudoStock] = []
+
+        try:
+            items.extend(self.listar_ingredientes(solo_con_stock=solo_con_stock))
+        except Exception as exc:
+            advertencias.append(f"Ingredientes no disponibles: {exc}")
+
+        try:
+            cats = self.listar_categorias_producto()
+            items.extend(self.listar_productos(solo_con_stock=solo_con_stock, categorias_map=cats))
+        except Exception as exc:
+            advertencias.append(f"Productos no disponibles: {exc}")
+
+        if not items and advertencias:
+            raise RuntimeError(" | ".join(advertencias))
+        return items, advertencias
+
+    def actualizar_item_stock(
+        self,
+        fudo_tipo: str,
+        fudo_id: str,
+        *,
+        stock: Optional[float] = None,
+        costo: Optional[float] = None,
+        stock_control: Optional[bool] = None,
+    ) -> ResultadoPatchFudo:
+        """Envía PATCH JSON:API a /ingredients/{id} o /products/{id} (o simula en Modo Mock)."""
+        tipo = "ingredient" if fudo_tipo == "ingredient" else "product"
+        endpoint_seg = "ingredients" if tipo == "ingredient" else "products"
+        attrs: Dict[str, Any] = {}
+        if stock is not None:
+            attrs["stock"] = round(float(stock), 4)
+        if costo is not None:
+            attrs["cost"] = round(float(costo), 2)
+        if stock_control is not None:
+            attrs["stockControl"] = bool(stock_control)
+
+        if not attrs:
+            return ResultadoPatchFudo(
+                ok=False,
+                fudo_tipo=tipo,
+                fudo_id=str(fudo_id),
+                estado="error_api",
+                mensaje="No hay atributos para actualizar.",
+            )
+
+        if self.mock_mode:
+            encontrado = next(
+                (i for i in self._mock_items if i.fudo_tipo == tipo and i.fudo_id == str(fudo_id)),
+                None,
+            )
+            if encontrado:
+                if stock is not None:
+                    encontrado.stock_actual = round(float(stock), 4)
+                if costo is not None:
+                    encontrado.costo_actual = round(float(costo), 2)
+                if stock_control is not None:
+                    encontrado.control_stock = bool(stock_control)
+            return ResultadoPatchFudo(
+                ok=True,
+                fudo_tipo=tipo,
+                fudo_id=str(fudo_id),
+                estado="simulado_mock",
+                http_status=200,
+                mensaje=f"Actualización simulada en Modo Mock ({datetime.now().strftime('%H:%M:%S')}).",
+                respuesta={"data": {"type": tipo, "id": str(fudo_id), "attributes": attrs}},
+            )
+
+        if not self.tiene_credenciales:
+            return ResultadoPatchFudo(
+                ok=False,
+                fudo_tipo=tipo,
+                fudo_id=str(fudo_id),
+                estado="error_permiso",
+                sin_permiso_escritura=True,
+                mensaje="Sin credenciales de Fudo API configuradas.",
+            )
+
+        url = f"{self.api_url}/{endpoint_seg}/{urllib.parse.quote(str(fudo_id))}"
+        body = {
+            "data": {
+                "type": tipo,
+                "id": str(fudo_id),
+                "attributes": attrs,
+            }
+        }
+        try:
+            headers = {
+                **self._headers_auth(),
+                "Content-Type": "application/vnd.api+json",
+                "Accept": "application/vnd.api+json, application/json",
+            }
+            status, parsed, raw = _request_json("PATCH", url, headers=headers, payload=body, timeout=self.timeout)
+            if 200 <= status < 300:
+                return ResultadoPatchFudo(
+                    ok=True,
+                    fudo_tipo=tipo,
+                    fudo_id=str(fudo_id),
+                    estado="aplicado_api",
+                    http_status=status,
+                    mensaje="Actualizado correctamente en Fudo.",
+                    respuesta=parsed,
+                )
+            sin_perm = _es_error_permiso_escritura(status)
+            return ResultadoPatchFudo(
+                ok=False,
+                fudo_tipo=tipo,
+                fudo_id=str(fudo_id),
+                estado="error_permiso" if sin_perm else "error_api",
+                sin_permiso_escritura=sin_perm,
+                http_status=status,
+                mensaje=(
+                    f"Fudo no permitió escritura (HTTP {status}). Usá la exportación CSV/Excel."
+                    if sin_perm
+                    else f"Fudo API devolvió HTTP {status}: {raw[:180]}"
+                ),
+                respuesta=parsed,
+            )
+        except Exception as exc:
+            return ResultadoPatchFudo(
+                ok=False,
+                fudo_tipo=tipo,
+                fudo_id=str(fudo_id),
+                estado="error_api",
+                mensaje=f"Error de red al actualizar Fudo: {exc}",
+            )

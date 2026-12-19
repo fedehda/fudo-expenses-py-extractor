@@ -25,7 +25,7 @@ EXTENSIONES_VALIDAS = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".bmp"}
 # Versión del prompt/esquema: invalida la caché de evaluación cuando cambia.
 VERSION_EXTRACCION = "5"
 
-APP_VERSION = "2.3.5"
+APP_VERSION = "2.4.0"
 GITHUB_REPO_DEFAULT = "fedehda/fudo-expenses-py-extractor"
 ASSET_ACTUALIZACION = "FudoExtractor-Windows.zip"
 
@@ -83,3 +83,10 @@ class Config:
     github_repo = os.getenv("GITHUB_REPO", GITHUB_REPO_DEFAULT).strip() or GITHUB_REPO_DEFAULT
     github_token = os.getenv("GITHUB_TOKEN", "").strip()
     verificar_actualizaciones_inicio = _bool_env("VERIFICAR_ACTUALIZACIONES", True)
+
+    # Integración opcional con API pública de Fudo POS (Inventario y Stock)
+    fudo_api_key = os.getenv("FUDO_API_KEY", "").strip()
+    fudo_api_secret = os.getenv("FUDO_API_SECRET", "").strip()
+    fudo_auth_url = os.getenv("FUDO_AUTH_URL", "https://auth.fu.do/api").strip() or "https://auth.fu.do/api"
+    fudo_api_url = (os.getenv("FUDO_API_URL", "https://api.fu.do/v1alpha1").strip() or "https://api.fu.do/v1alpha1").rstrip("/")
+    fudo_mock_mode = _bool_env("FUDO_MOCK_MODE", False)

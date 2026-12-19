@@ -30,6 +30,7 @@ from .config import APP_VERSION, BASE_DIR, Config, clave_valida
 from .dialogo_precios import DialogoAuditarEscala, DialogoUnificarProductos
 from .excel import GestorExcel, aprender_de_excel
 from .extractores import MotorIA
+from .fudo_api import ClienteFudoAPI
 from .memoria import Memoria
 from .precios import (
     ItemHistorico,
@@ -40,7 +41,10 @@ from .precios import (
 from .imagen import generar_nombre_estandarizado
 from .popup_revision import DecisionRevision, mostrar_dialogo_revision
 from .router import RouterTickets, crear_contexto_lote, resumen_correlatividad_lote
+from .sidebar import SidebarMenuFrame
+from .tab_config_fudo import TabConfigFudo
 from .tab_historial import DialogoFrancosRapidos, TabHistorialCalendario
+from .tab_inventario import TabInventarioFudo
 from .tab_reglas import TabReglasExcepciones
 from .validaciones import parsear_monto_ar
 
@@ -48,9 +52,9 @@ from .validaciones import parsear_monto_ar
 class FudoExtractorGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title(f"FudoExtractor v{APP_VERSION} — Centro de Control Contable & Precios")
-        self.root.geometry("1120x740")
-        self.root.minsize(960, 600)
+        self.root.title(f"FudoExtractor v{APP_VERSION} — Centro de Control Contable, Stock & Precios")
+        self.root.geometry("1220x760")
+        self.root.minsize(1040, 640)
 
         # Configuración de rutas y memoria
         self.base_dir = BASE_DIR
@@ -58,6 +62,7 @@ class FudoExtractorGUI:
         self.memoria = Memoria(self.db_path)
         self.catalogo = CatalogoFudo()
         self.motor_ia = MotorIA()
+        self.fudo_api = ClienteFudoAPI()
 
         # Variables de estado
         self.procesando = False
@@ -108,13 +113,62 @@ class FudoExtractorGUI:
         self.style.configure("Treeview", font=("Segoe UI", 9), rowheight=24)
 
     def _construir_ui(self):
-        # 1. Header institucional superior
-        header_frame = tk.Frame(self.root, bg=self.color_primario, height=52)
-        header_frame.pack(fill="x", side="top")
+        # Contenedor principal: Menú lateral oscuro + Área derecha (header + vista + status)
+        shell = tk.Frame(self.root, bg=self.color_fondo)
+        shell.pack(fill="both", expand=True)
 
-        lbl_logo = tk.Label(header_frame, text=f"🧾 FudoExtractor v{APP_VERSION}", font=("Segoe UI", 14, "bold"),
-                            fg="#FFFFFF", bg=self.color_primario)
-        lbl_logo.pack(side="left", padx=16, pady=10)
+        secciones = [
+            ("Operación", [
+                ("procesar", "📥", "Procesar Comprobantes"),
+                ("historial", "📅", "Historial y Calendario"),
+            ]),
+            ("Inventario & Stock", [
+                ("inventario", "📦", "Stock e Inventario"),
+            ]),
+            ("Precios & Proveedores", [
+                ("precios", "📊", "Histórico de Precios"),
+                ("alertas", "🚨", "Alertas de Aumento"),
+                ("proveedor", "🏢", "Ficha Proveedores"),
+                ("entrenamiento", "🎯", "Entrenamiento"),
+            ]),
+            ("Sistema", [
+                ("reglas", "⚙️", "Reglas y Excepciones"),
+                ("config_fudo", "🔌", "Conexión Fudo API"),
+                ("herramientas", "🧠", "Aprender / Evaluar"),
+            ]),
+        ]
+
+        self._titulos_vistas = {
+            key: f"{ico}  {txt}"
+            for _sec, items in secciones
+            for key, ico, txt in items
+        }
+
+        self.sidebar = SidebarMenuFrame(
+            shell,
+            secciones,
+            on_select=self._cambiar_vista,
+            app_title="FudoExtractor",
+            version_str=APP_VERSION,
+        )
+        self.sidebar.pack(side="left", fill="y")
+
+        area_der = tk.Frame(shell, bg=self.color_fondo)
+        area_der.pack(side="right", fill="both", expand=True)
+
+        # 1. Header contextual superior
+        header_frame = tk.Frame(area_der, bg=self.color_primario, height=54)
+        header_frame.pack(fill="x", side="top")
+        header_frame.pack_propagate(False)
+
+        self.lbl_seccion_activa = tk.Label(
+            header_frame,
+            text="📥  Procesar Comprobantes",
+            font=("Segoe UI", 13, "bold"),
+            fg="#FFFFFF",
+            bg=self.color_primario,
+        )
+        self.lbl_seccion_activa.pack(side="left", padx=16, pady=10)
 
         self.btn_actualizar = tk.Button(
             header_frame,
@@ -130,56 +184,36 @@ class FudoExtractorGUI:
             pady=4,
             command=self._abrir_dialogo_actualizacion,
         )
-        self.btn_actualizar.pack(side="right", padx=(6, 14), pady=10)
+        self.btn_actualizar.pack(side="right", padx=(6, 14), pady=12)
+
+        self.btn_fudo_estado = tk.Button(
+            header_frame,
+            text="Fudo: ...",
+            font=("Segoe UI", 8, "bold"),
+            fg="#FFFFFF",
+            bg="#566573",
+            activebackground="#2C3E50",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=4,
+            command=lambda: self.sidebar.seleccionar("config_fudo", notificar=True),
+        )
+        self.btn_fudo_estado.pack(side="right", padx=6, pady=12)
 
         ia_status = f"IA: {self.motor_ia.cfg.gemini_model}" if self.motor_ia.disponible else "IA: Sin Clave"
-        lbl_ia = tk.Label(header_frame, text=ia_status, font=("Segoe UI", 9),
-                          fg="#D4E6F1", bg=self.color_primario)
-        lbl_ia.pack(side="right", padx=8, pady=12)
-
-        # 2. Notebook de pestañas principales
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=12, pady=8)
-
-        # Crear contenedores de pestañas
-        self.tab_procesar = ttk.Frame(self.notebook)
-        self.tab_historial = TabHistorialCalendario(
-            self.notebook,
-            memoria=self.memoria,
-            catalogo=self.catalogo,
-            base_dir=self.base_dir,
-            on_historial_cambiado=self._cargar_datos_precios,
+        lbl_ia = tk.Label(
+            header_frame,
+            text=ia_status,
+            font=("Segoe UI", 8),
+            fg="#D4E6F1",
+            bg=self.color_primario,
         )
-        self.tab_reglas = TabReglasExcepciones(
-            self.notebook,
-            memoria=self.memoria,
-            catalogo=self.catalogo,
-        )
-        self.tab_entrenamiento = ttk.Frame(self.notebook)
-        self.tab_precios = ttk.Frame(self.notebook)
-        self.tab_alertas = ttk.Frame(self.notebook)
-        self.tab_proveedor = ttk.Frame(self.notebook)
-        self.tab_herramientas = ttk.Frame(self.notebook)
+        lbl_ia.pack(side="right", padx=8, pady=14)
 
-        self.notebook.add(self.tab_procesar, text="📥 Procesar Comprobantes")
-        self.notebook.add(self.tab_historial, text="📅 Historial y Calendario")
-        self.notebook.add(self.tab_reglas, text="⚙️ Reglas y Excepciones")
-        self.notebook.add(self.tab_entrenamiento, text="🎯 Entrenamiento de Proveedores")
-        self.notebook.add(self.tab_precios, text="📊 Histórico de Precios")
-        self.notebook.add(self.tab_alertas, text="🚨 Alertas de Aumento")
-        self.notebook.add(self.tab_proveedor, text="🏢 Ficha Proveedores")
-        self.notebook.add(self.tab_herramientas, text="🧠 Aprender / Evaluar")
-
-        # Construir cada pestaña
-        self._construir_tab_procesar()
-        self._construir_tab_entrenamiento()
-        self._construir_tab_precios()
-        self._construir_tab_alertas()
-        self._construir_tab_proveedor()
-        self._construir_tab_herramientas()
-
-        # 3. Barra de estado inferior
-        self.status_bar = tk.Frame(self.root, bg="#EAEDED", height=24)
+        # 2. Barra de estado inferior
+        self.status_bar = tk.Frame(area_der, bg="#EAEDED", height=24)
         self.status_bar.pack(fill="x", side="bottom")
 
         self.lbl_status = tk.Label(self.status_bar, text="Listo.", font=("Segoe UI", 8),
@@ -189,6 +223,117 @@ class FudoExtractorGUI:
         self.lbl_db_info = tk.Label(self.status_bar, text=f"BD: {self.db_path.name}", font=("Segoe UI", 8),
                                     bg="#EAEDED", fg="#7F8C8D")
         self.lbl_db_info.pack(side="right", padx=8)
+
+        # 3. Área de contenido (vistas intercambiables conservando su estado)
+        self.content_frame = ttk.Frame(area_der)
+        self.content_frame.pack(fill="both", expand=True, padx=10, pady=8)
+
+        self.tab_procesar = ttk.Frame(self.content_frame)
+        self.tab_historial = TabHistorialCalendario(
+            self.content_frame,
+            memoria=self.memoria,
+            catalogo=self.catalogo,
+            base_dir=self.base_dir,
+            on_historial_cambiado=self._on_datos_actualizados,
+        )
+        self.tab_inventario = TabInventarioFudo(
+            self.content_frame,
+            memoria=self.memoria,
+            fudo_api=self.fudo_api,
+            base_dir=self.base_dir,
+            on_badges_cambiados=self._actualizar_badges_sidebar,
+            on_abrir_config_fudo=lambda: self.sidebar.seleccionar("config_fudo", notificar=True),
+        )
+        self.tab_reglas = TabReglasExcepciones(
+            self.content_frame,
+            memoria=self.memoria,
+            catalogo=self.catalogo,
+        )
+        self.tab_config_fudo = TabConfigFudo(
+            self.content_frame,
+            base_dir=self.base_dir,
+            fudo_api=self.fudo_api,
+            on_config_cambiada=self._actualizar_pill_fudo,
+            on_sincronizar_ahora=self._ir_y_sincronizar_fudo,
+        )
+        self.tab_entrenamiento = ttk.Frame(self.content_frame)
+        self.tab_precios = ttk.Frame(self.content_frame)
+        self.tab_alertas = ttk.Frame(self.content_frame)
+        self.tab_proveedor = ttk.Frame(self.content_frame)
+        self.tab_herramientas = ttk.Frame(self.content_frame)
+
+        self._vistas: Dict[str, tk.Widget] = {
+            "procesar": self.tab_procesar,
+            "historial": self.tab_historial,
+            "inventario": self.tab_inventario,
+            "reglas": self.tab_reglas,
+            "config_fudo": self.tab_config_fudo,
+            "entrenamiento": self.tab_entrenamiento,
+            "precios": self.tab_precios,
+            "alertas": self.tab_alertas,
+            "proveedor": self.tab_proveedor,
+            "herramientas": self.tab_herramientas,
+        }
+
+        # Construir cada vista interna
+        self._construir_tab_procesar()
+        self._construir_tab_entrenamiento()
+        self._construir_tab_precios()
+        self._construir_tab_alertas()
+        self._construir_tab_proveedor()
+        self._construir_tab_herramientas()
+
+        self._actualizar_pill_fudo()
+        self._actualizar_badges_sidebar()
+        self.sidebar.seleccionar("procesar", notificar=True)
+
+    def _cambiar_vista(self, key: str):
+        vista = self._vistas.get(key)
+        if not vista:
+            return
+        for w in self._vistas.values():
+            w.pack_forget()
+        vista.pack(fill="both", expand=True)
+        self.lbl_seccion_activa.configure(text=self._titulos_vistas.get(key, key))
+        if key == "inventario":
+            self.tab_inventario.refrescar_todo()
+        elif key == "config_fudo":
+            self.tab_config_fudo.refrescar_estado()
+
+    def _on_datos_actualizados(self):
+        self._cargar_datos_precios()
+        if hasattr(self, "tab_inventario"):
+            self.tab_inventario.refrescar_todo()
+        self._actualizar_badges_sidebar()
+
+    def _ir_y_sincronizar_fudo(self):
+        self.sidebar.seleccionar("inventario", notificar=True)
+        self.tab_inventario.sincronizar_desde_fudo_async()
+
+    def _actualizar_pill_fudo(self):
+        if not hasattr(self, "btn_fudo_estado"):
+            return
+        if self.fudo_api.mock_mode:
+            self.btn_fudo_estado.configure(text="🧪 Fudo: Mock", bg="#9A7D0A")
+        elif self.fudo_api.tiene_credenciales:
+            self.btn_fudo_estado.configure(text="🟢 Fudo: API lista", bg="#1E8449")
+        else:
+            self.btn_fudo_estado.configure(text="⚠ Fudo: Sin claves", bg="#7F8C8D")
+
+    def _actualizar_badges_sidebar(self):
+        if not hasattr(self, "sidebar"):
+            return
+        try:
+            stock_bajo = self.memoria.contar_alertas_stock_bajo()
+            self.sidebar.set_badge("inventario", stock_bajo, color="#B9770E")
+        except Exception:
+            pass
+        try:
+            umbral = self.var_umbral.get() if hasattr(self, "var_umbral") else 10.0
+            n_alertas = len(self.memoria.consultar_alertas_aumento(umbral_pct=umbral))
+            self.sidebar.set_badge("alertas", n_alertas, color="#C0392B")
+        except Exception:
+            pass
 
     # =========================================================================
     # PESTAÑA 1: PROCESAMIENTO DE COMPROBANTES
@@ -1506,6 +1651,7 @@ class FudoExtractorGUI:
                 ),
                 tags=("alerta",)
             )
+        self._actualizar_badges_sidebar()
 
     # =========================================================================
     # PESTAÑA 4: FICHA POR PROVEEDOR

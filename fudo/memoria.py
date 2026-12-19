@@ -177,6 +177,76 @@ class Memoria:
                     nombre_canonico TEXT NOT NULL,
                     creado TIMESTAMP
                 )""")
+            # Tablas de integración Fudo POS: stock, mapeo de artículos, conteos y auditoría
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS fudo_inventario_cache (
+                    fudo_tipo TEXT NOT NULL,
+                    fudo_id TEXT NOT NULL,
+                    nombre TEXT NOT NULL,
+                    categoria TEXT,
+                    unidad TEXT DEFAULT 'un',
+                    stock_actual REAL DEFAULT 0,
+                    stock_minimo REAL DEFAULT 0,
+                    costo_actual REAL DEFAULT 0,
+                    precio_venta REAL DEFAULT 0,
+                    control_stock INTEGER DEFAULT 0,
+                    activo INTEGER DEFAULT 1,
+                    raw_json TEXT,
+                    actualizado TIMESTAMP,
+                    PRIMARY KEY (fudo_tipo, fudo_id)
+                )""")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_fudo_inv_nombre ON fudo_inventario_cache(nombre)")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS fudo_mapeo_articulos (
+                    producto_normalizado TEXT PRIMARY KEY,
+                    fudo_tipo TEXT NOT NULL,
+                    fudo_id TEXT NOT NULL,
+                    fudo_nombre TEXT NOT NULL,
+                    factor_conversion REAL DEFAULT 1.0,
+                    unidad_compra TEXT,
+                    unidad_fudo TEXT,
+                    ultimo_costo_compra REAL,
+                    confirmado INTEGER DEFAULT 1,
+                    actualizado TIMESTAMP
+                )""")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS fudo_conteos_stock (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_iso TEXT NOT NULL,
+                    fudo_tipo TEXT NOT NULL,
+                    fudo_id TEXT NOT NULL,
+                    fudo_nombre TEXT NOT NULL,
+                    stock_fudo REAL NOT NULL,
+                    stock_real REAL NOT NULL,
+                    diferencia REAL NOT NULL,
+                    costo_unit REAL DEFAULT 0,
+                    valor_merma REAL DEFAULT 0,
+                    motivo TEXT,
+                    nota TEXT,
+                    estado TEXT DEFAULT 'registrado',
+                    creado TIMESTAMP
+                )""")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS fudo_movimientos_stock (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_iso TEXT NOT NULL,
+                    origen TEXT NOT NULL,
+                    referencia TEXT,
+                    articulo_id INTEGER,
+                    fudo_tipo TEXT NOT NULL,
+                    fudo_id TEXT NOT NULL,
+                    fudo_nombre TEXT NOT NULL,
+                    stock_anterior REAL,
+                    delta_cantidad REAL,
+                    stock_nuevo REAL,
+                    costo_anterior REAL,
+                    costo_nuevo REAL,
+                    metodo_costo TEXT,
+                    estado TEXT NOT NULL,
+                    detalle TEXT,
+                    creado TIMESTAMP
+                )""")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_fudo_mov_art ON fudo_movimientos_stock(articulo_id)")
 
             # Backfill idempotente de fecha_iso para registros históricos existentes
             rows_c = c.execute(
@@ -1440,3 +1510,294 @@ class Memoria:
                         (pu, imp, trib, a["id"]),
                     )
             return True
+
+    # ------------------------------------------------------------------ inventario y stock Fudo API
+    def sincronizar_cache_inventario(self, items: List[Any]) -> int:
+        """Actualiza fudo_inventario_cache preservando stock_minimo local configurado por el usuario."""
+        if not items:
+            return 0
+        ahora = datetime.now().isoformat(timespec="seconds")
+        guardados = 0
+        with self._conn() as c:
+            for it in items:
+                if isinstance(it, dict):
+                    f_tipo = str(it.get("fudo_tipo") or "ingredient")
+                    f_id = str(it.get("fudo_id") or "")
+                    nombre = str(it.get("nombre") or "").strip()
+                    cat = str(it.get("categoria") or "")
+                    unidad = str(it.get("unidad") or "un")
+                    stock = round(float(it.get("stock_actual") or 0.0), 4)
+                    costo = round(float(it.get("costo_actual") or 0.0), 2)
+                    precio = round(float(it.get("precio_venta") or 0.0), 2)
+                    control = 1 if it.get("control_stock") else 0
+                    activo = 1 if it.get("activo", True) else 0
+                    raw = it.get("raw") or {}
+                else:
+                    f_tipo = str(getattr(it, "fudo_tipo", "ingredient"))
+                    f_id = str(getattr(it, "fudo_id", ""))
+                    nombre = str(getattr(it, "nombre", "") or "").strip()
+                    cat = str(getattr(it, "categoria", "") or "")
+                    unidad = str(getattr(it, "unidad", "un") or "un")
+                    stock = round(float(getattr(it, "stock_actual", 0.0) or 0.0), 4)
+                    costo = round(float(getattr(it, "costo_actual", 0.0) or 0.0), 2)
+                    precio = round(float(getattr(it, "precio_venta", 0.0) or 0.0), 2)
+                    control = 1 if getattr(it, "control_stock", False) else 0
+                    activo = 1 if getattr(it, "activo", True) else 0
+                    raw = getattr(it, "raw", {}) or {}
+                if not f_id or not nombre:
+                    continue
+                prev = c.execute(
+                    "SELECT stock_minimo FROM fudo_inventario_cache WHERE fudo_tipo = ? AND fudo_id = ?",
+                    (f_tipo, f_id),
+                ).fetchone()
+                stock_min_prev = float(prev["stock_minimo"]) if prev else 0.0
+                raw_str = json.dumps(raw, ensure_ascii=False) if raw else None
+                c.execute("""
+                    INSERT INTO fudo_inventario_cache (
+                        fudo_tipo, fudo_id, nombre, categoria, unidad,
+                        stock_actual, stock_minimo, costo_actual, precio_venta,
+                        control_stock, activo, raw_json, actualizado
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(fudo_tipo, fudo_id) DO UPDATE SET
+                        nombre = excluded.nombre,
+                        categoria = excluded.categoria,
+                        unidad = excluded.unidad,
+                        stock_actual = excluded.stock_actual,
+                        stock_minimo = ?,
+                        costo_actual = excluded.costo_actual,
+                        precio_venta = excluded.precio_venta,
+                        control_stock = excluded.control_stock,
+                        activo = excluded.activo,
+                        raw_json = excluded.raw_json,
+                        actualizado = excluded.actualizado
+                """, (
+                    f_tipo, f_id, nombre, cat, unidad,
+                    stock, stock_min_prev, costo, precio,
+                    control, activo, raw_str, ahora, stock_min_prev,
+                ))
+                guardados += 1
+        return guardados
+
+    def listar_inventario_cache(
+        self,
+        *,
+        filtro_texto: Optional[str] = None,
+        filtro_tipo: Optional[str] = None,
+        solo_con_control: bool = False,
+        solo_bajo_minimo: bool = False,
+    ) -> List[Dict[str, Any]]:
+        query = "SELECT * FROM fudo_inventario_cache WHERE 1=1"
+        params: List[Any] = []
+        if filtro_tipo in ("ingredient", "product"):
+            query += " AND fudo_tipo = ?"
+            params.append(filtro_tipo)
+        if solo_con_control:
+            query += " AND control_stock = 1"
+        if solo_bajo_minimo:
+            query += " AND control_stock = 1 AND stock_actual <= stock_minimo"
+        if filtro_texto and filtro_texto.strip():
+            query += " AND (LOWER(nombre) LIKE ? OR LOWER(COALESCE(categoria, '')) LIKE ?)"
+            pat = f"%{filtro_texto.strip().lower()}%"
+            params.extend([pat, pat])
+        query += " ORDER BY fudo_tipo ASC, nombre ASC"
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(query, params).fetchall()]
+
+    def actualizar_item_cache_local(
+        self,
+        fudo_tipo: str,
+        fudo_id: str,
+        *,
+        stock_actual: Optional[float] = None,
+        stock_minimo: Optional[float] = None,
+        costo_actual: Optional[float] = None,
+    ) -> bool:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT * FROM fudo_inventario_cache WHERE fudo_tipo = ? AND fudo_id = ?",
+                (fudo_tipo, str(fudo_id)),
+            ).fetchone()
+            if not row:
+                return False
+            st = round(float(stock_actual), 4) if stock_actual is not None else float(row["stock_actual"] or 0.0)
+            st_min = round(float(stock_minimo), 4) if stock_minimo is not None else float(row["stock_minimo"] or 0.0)
+            co = round(float(costo_actual), 2) if costo_actual is not None else float(row["costo_actual"] or 0.0)
+            ahora = datetime.now().isoformat(timespec="seconds")
+            c.execute("""
+                UPDATE fudo_inventario_cache
+                SET stock_actual = ?, stock_minimo = ?, costo_actual = ?, actualizado = ?
+                WHERE fudo_tipo = ? AND fudo_id = ?
+            """, (st, st_min, co, ahora, fudo_tipo, str(fudo_id)))
+            return True
+
+    def actualizar_stock_minimo(self, fudo_tipo: str, fudo_id: str, stock_minimo: float) -> bool:
+        return self.actualizar_item_cache_local(
+            fudo_tipo, fudo_id, stock_minimo=max(0.0, float(stock_minimo))
+        )
+
+    def contar_alertas_stock_bajo(self) -> int:
+        with self._conn() as c:
+            r = c.execute("""
+                SELECT COUNT(*) AS cnt FROM fudo_inventario_cache
+                WHERE control_stock = 1
+                  AND (stock_actual <= 0 OR (stock_minimo > 0 AND stock_actual <= stock_minimo))
+            """).fetchone()
+            return int(r["cnt"] or 0) if r else 0
+
+    def guardar_mapeo_articulo(
+        self,
+        *,
+        producto_normalizado: str,
+        fudo_tipo: str,
+        fudo_id: str,
+        fudo_nombre: str,
+        factor_conversion: float = 1.0,
+        unidad_compra: Optional[str] = None,
+        unidad_fudo: Optional[str] = None,
+        ultimo_costo_compra: Optional[float] = None,
+        confirmado: bool = True,
+    ) -> None:
+        pn = normalizar_producto(producto_normalizado)
+        if not pn:
+            return
+        factor = float(factor_conversion or 1.0)
+        if factor <= 0:
+            factor = 1.0
+        ahora = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as c:
+            c.execute("""
+                INSERT INTO fudo_mapeo_articulos (
+                    producto_normalizado, fudo_tipo, fudo_id, fudo_nombre,
+                    factor_conversion, unidad_compra, unidad_fudo,
+                    ultimo_costo_compra, confirmado, actualizado
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(producto_normalizado) DO UPDATE SET
+                    fudo_tipo = excluded.fudo_tipo,
+                    fudo_id = excluded.fudo_id,
+                    fudo_nombre = excluded.fudo_nombre,
+                    factor_conversion = excluded.factor_conversion,
+                    unidad_compra = excluded.unidad_compra,
+                    unidad_fudo = excluded.unidad_fudo,
+                    ultimo_costo_compra = COALESCE(excluded.ultimo_costo_compra, fudo_mapeo_articulos.ultimo_costo_compra),
+                    confirmado = excluded.confirmado,
+                    actualizado = excluded.actualizado
+            """, (
+                pn, fudo_tipo, str(fudo_id), fudo_nombre.strip(),
+                round(factor, 4), unidad_compra, unidad_fudo,
+                round(float(ultimo_costo_compra), 2) if ultimo_costo_compra is not None else None,
+                1 if confirmado else 0, ahora,
+            ))
+
+    def listar_mapeos_articulos(self) -> Dict[str, Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM fudo_mapeo_articulos ORDER BY producto_normalizado ASC").fetchall()
+            return {r["producto_normalizado"]: dict(r) for r in rows}
+
+    def eliminar_mapeo_articulo(self, producto_normalizado: str) -> bool:
+        pn = normalizar_producto(producto_normalizado)
+        with self._conn() as c:
+            cur = c.execute("DELETE FROM fudo_mapeo_articulos WHERE producto_normalizado = ?", (pn,))
+            return cur.rowcount > 0
+
+    def listar_articulos_pendientes_stock(self, limite: int = 300) -> List[Dict[str, Any]]:
+        """Lista compras históricas que aún no tienen un movimiento de stock aplicado/simulado."""
+        with self._conn() as c:
+            rows = c.execute("""
+                SELECT a.*
+                FROM articulos_historico a
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM fudo_movimientos_stock m
+                    WHERE m.articulo_id = a.id
+                      AND m.origen = 'compra_factura'
+                      AND m.estado IN ('aplicado_api', 'simulado_mock', 'exportado_csv')
+                )
+                ORDER BY COALESCE(a.fecha_iso, a.fecha) DESC, a.id DESC
+                LIMIT ?
+            """, (limite,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def registrar_conteo_stock(
+        self,
+        *,
+        fecha_iso: str,
+        fudo_tipo: str,
+        fudo_id: str,
+        fudo_nombre: str,
+        stock_fudo: float,
+        stock_real: float,
+        diferencia: float,
+        costo_unit: float = 0.0,
+        valor_merma: float = 0.0,
+        motivo: str = "Ajuste conteo",
+        nota: str = "",
+        estado: str = "registrado",
+    ) -> int:
+        ahora = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as c:
+            cur = c.execute("""
+                INSERT INTO fudo_conteos_stock (
+                    fecha_iso, fudo_tipo, fudo_id, fudo_nombre,
+                    stock_fudo, stock_real, diferencia, costo_unit,
+                    valor_merma, motivo, nota, estado, creado
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                fecha_iso, fudo_tipo, str(fudo_id), fudo_nombre,
+                round(float(stock_fudo), 4), round(float(stock_real), 4),
+                round(float(diferencia), 4), round(float(costo_unit), 2),
+                round(float(valor_merma), 2), motivo, nota, estado, ahora,
+            ))
+            return int(cur.lastrowid)
+
+    def listar_conteos_stock(self, limite: int = 200) -> List[Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT * FROM fudo_conteos_stock ORDER BY fecha_iso DESC, id DESC LIMIT ?",
+                (limite,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def registrar_movimiento_stock(
+        self,
+        *,
+        fecha_iso: str,
+        origen: str,
+        fudo_tipo: str,
+        fudo_id: str,
+        fudo_nombre: str,
+        estado: str,
+        referencia: Optional[str] = None,
+        articulo_id: Optional[int] = None,
+        stock_anterior: Optional[float] = None,
+        delta_cantidad: Optional[float] = None,
+        stock_nuevo: Optional[float] = None,
+        costo_anterior: Optional[float] = None,
+        costo_nuevo: Optional[float] = None,
+        metodo_costo: Optional[str] = None,
+        detalle: Optional[str] = None,
+    ) -> int:
+        ahora = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as c:
+            cur = c.execute("""
+                INSERT INTO fudo_movimientos_stock (
+                    fecha_iso, origen, referencia, articulo_id,
+                    fudo_tipo, fudo_id, fudo_nombre,
+                    stock_anterior, delta_cantidad, stock_nuevo,
+                    costo_anterior, costo_nuevo, metodo_costo,
+                    estado, detalle, creado
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                fecha_iso, origen, referencia, articulo_id,
+                fudo_tipo, str(fudo_id), fudo_nombre,
+                stock_anterior, delta_cantidad, stock_nuevo,
+                costo_anterior, costo_nuevo, metodo_costo,
+                estado, detalle, ahora,
+            ))
+            return int(cur.lastrowid)
+
+    def listar_movimientos_stock(self, limite: int = 250) -> List[Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT * FROM fudo_movimientos_stock ORDER BY id DESC LIMIT ?",
+                (limite,),
+            ).fetchall()
+            return [dict(r) for r in rows]
