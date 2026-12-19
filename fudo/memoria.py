@@ -261,6 +261,14 @@ class Memoria:
                 )""")
             c.execute("CREATE INDEX IF NOT EXISTS idx_fudo_prov_norm ON fudo_proveedores_cache(nombre_norm)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_fudo_prov_cuit ON fudo_proveedores_cache(cuit)")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS plan_proveedores_meta (
+                    proveedor_norm TEXT PRIMARY KEY,
+                    proveedor_nombre TEXT NOT NULL,
+                    pago_semanal_meta REAL,
+                    nota TEXT,
+                    actualizado TIMESTAMP
+                )""")
 
             # Backfill idempotente de fecha_iso para registros históricos existentes
             rows_c = c.execute(
@@ -1936,3 +1944,50 @@ class Memoria:
                 if r:
                     return dict(r)
         return None
+
+    # ------------------------------------------------------------------ planificación semanal y metas de pago
+    def listar_articulos_para_planificacion(self, desde_iso: Optional[str] = None, limite: int = 10000) -> List[Dict[str, Any]]:
+        query = "SELECT * FROM articulos_historico WHERE 1=1"
+        params: List[Any] = []
+        if desde_iso:
+            query += " AND COALESCE(fecha_iso, '') >= ?"
+            params.append(desde_iso)
+        query += " ORDER BY COALESCE(fecha_iso, fecha) ASC, id ASC LIMIT ?"
+        params.append(limite)
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(query, params).fetchall()]
+
+    def guardar_meta_plan_proveedor(
+        self,
+        proveedor_nombre: str,
+        *,
+        pago_semanal_meta: Optional[float] = None,
+        nota: str = "",
+    ) -> None:
+        norm = normalizar_texto(proveedor_nombre)
+        if not norm:
+            return
+        ahora = datetime.now().isoformat(timespec="seconds")
+        meta_val = round(float(pago_semanal_meta), 2) if pago_semanal_meta is not None else None
+        with self._conn() as c:
+            c.execute("""
+                INSERT INTO plan_proveedores_meta (
+                    proveedor_norm, proveedor_nombre, pago_semanal_meta, nota, actualizado
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(proveedor_norm) DO UPDATE SET
+                    proveedor_nombre = excluded.proveedor_nombre,
+                    pago_semanal_meta = excluded.pago_semanal_meta,
+                    nota = excluded.nota,
+                    actualizado = excluded.actualizado
+            """, (norm, proveedor_nombre.strip(), meta_val, nota.strip(), ahora))
+
+    def listar_metas_plan_proveedores(self) -> Dict[str, Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM plan_proveedores_meta ORDER BY proveedor_nombre ASC").fetchall()
+            return {r["proveedor_norm"]: dict(r) for r in rows}
+
+    def eliminar_meta_plan_proveedor(self, proveedor_nombre: str) -> bool:
+        norm = normalizar_texto(proveedor_nombre)
+        with self._conn() as c:
+            cur = c.execute("DELETE FROM plan_proveedores_meta WHERE proveedor_norm = ?", (norm,))
+            return cur.rowcount > 0

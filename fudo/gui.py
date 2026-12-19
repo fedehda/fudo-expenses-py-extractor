@@ -45,6 +45,7 @@ from .sidebar import SidebarMenuFrame
 from .tab_config_fudo import TabConfigFudo
 from .tab_historial import DialogoFrancosRapidos, TabHistorialCalendario
 from .tab_inventario import TabInventarioFudo
+from .tab_planificacion import TabPlanificacionPedidos
 from .tab_reglas import TabReglasExcepciones
 from .validaciones import parsear_monto_ar
 
@@ -124,6 +125,7 @@ class FudoExtractorGUI:
             ]),
             ("Inventario & Stock", [
                 ("inventario", "📦", "Stock e Inventario"),
+                ("planificacion", "📈", "Pedidos y Presupuesto"),
             ]),
             ("Precios & Proveedores", [
                 ("precios", "📊", "Histórico de Precios"),
@@ -245,6 +247,11 @@ class FudoExtractorGUI:
             on_abrir_config_fudo=lambda: self.sidebar.seleccionar("config_fudo", notificar=True),
             on_proveedores_sincronizados=self._on_proveedores_fudo_sincronizados,
         )
+        self.tab_planificacion = TabPlanificacionPedidos(
+            self.content_frame,
+            memoria=self.memoria,
+            on_badges_cambiados=self._actualizar_badges_sidebar,
+        )
         self.tab_reglas = TabReglasExcepciones(
             self.content_frame,
             memoria=self.memoria,
@@ -267,6 +274,7 @@ class FudoExtractorGUI:
             "procesar": self.tab_procesar,
             "historial": self.tab_historial,
             "inventario": self.tab_inventario,
+            "planificacion": self.tab_planificacion,
             "reglas": self.tab_reglas,
             "config_fudo": self.tab_config_fudo,
             "entrenamiento": self.tab_entrenamiento,
@@ -298,6 +306,8 @@ class FudoExtractorGUI:
         self.lbl_seccion_activa.configure(text=self._titulos_vistas.get(key, key))
         if key == "inventario":
             self.tab_inventario.refrescar_todo()
+        elif key == "planificacion":
+            self.tab_planificacion.refrescar()
         elif key == "config_fudo":
             self.tab_config_fudo.refrescar_estado()
 
@@ -305,6 +315,8 @@ class FudoExtractorGUI:
         self._cargar_datos_precios()
         if hasattr(self, "tab_inventario"):
             self.tab_inventario.refrescar_todo()
+        if hasattr(self, "tab_planificacion"):
+            self.tab_planificacion.refrescar()
         self._actualizar_badges_sidebar()
 
     def _ir_y_sincronizar_fudo(self):
@@ -325,6 +337,11 @@ class FudoExtractorGUI:
         if hasattr(self, "_cargar_lista_entrenamiento"):
             try:
                 self._cargar_lista_entrenamiento()
+            except Exception:
+                pass
+        if hasattr(self, "tab_planificacion"):
+            try:
+                self.tab_planificacion.refrescar()
             except Exception:
                 pass
 
@@ -350,6 +367,12 @@ class FudoExtractorGUI:
             umbral = self.var_umbral.get() if hasattr(self, "var_umbral") else 10.0
             n_alertas = len(self.memoria.consultar_alertas_aumento(umbral_pct=umbral))
             self.sidebar.set_badge("alertas", n_alertas, color="#C0392B")
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "tab_planificacion"):
+                atrasados = self.tab_planificacion.proveedores_atrasados
+                self.sidebar.set_badge("planificacion", atrasados, color="#B9770E")
         except Exception:
             pass
 
