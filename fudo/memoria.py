@@ -247,6 +247,20 @@ class Memoria:
                     creado TIMESTAMP
                 )""")
             c.execute("CREATE INDEX IF NOT EXISTS idx_fudo_mov_art ON fudo_movimientos_stock(articulo_id)")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS fudo_proveedores_cache (
+                    fudo_id TEXT PRIMARY KEY,
+                    nombre TEXT NOT NULL,
+                    nombre_norm TEXT NOT NULL,
+                    cuit TEXT,
+                    saldo_raw REAL DEFAULT 0,
+                    saldo_deuda REAL DEFAULT 0,
+                    telefono TEXT,
+                    raw_json TEXT,
+                    actualizado TIMESTAMP
+                )""")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_fudo_prov_norm ON fudo_proveedores_cache(nombre_norm)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_fudo_prov_cuit ON fudo_proveedores_cache(cuit)")
 
             # Backfill idempotente de fecha_iso para registros históricos existentes
             rows_c = c.execute(
@@ -1801,3 +1815,124 @@ class Memoria:
                 (limite,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------ proveedores y saldos Fudo API
+    def sincronizar_cache_proveedores(self, proveedores: List[Any]) -> Dict[str, int]:
+        """Actualiza fudo_proveedores_cache y alinea nombres/CUITs en proveedores_memoria sin pisar hábitos."""
+        stats = {"cache_guardados": 0, "memoria_actualizados": 0, "memoria_nuevos": 0}
+        if not proveedores:
+            return stats
+        ahora = datetime.now().isoformat(timespec="seconds")
+
+        with self._conn() as c:
+            for p in proveedores:
+                if isinstance(p, dict):
+                    fid = str(p.get("fudo_id") or "").strip()
+                    nombre = str(p.get("nombre") or "").strip()
+                    cuit_in = solo_digitos(p.get("cuit"))
+                    saldo_raw = round(float(p.get("saldo_raw") or 0.0), 2)
+                    saldo_deuda = round(float(p.get("saldo_deuda") or 0.0), 2)
+                    tel = str(p.get("telefono") or "").strip()
+                    raw = p.get("raw") or {}
+                else:
+                    fid = str(getattr(p, "fudo_id", "") or "").strip()
+                    nombre = str(getattr(p, "nombre", "") or "").strip()
+                    cuit_in = solo_digitos(getattr(p, "cuit", None))
+                    saldo_raw = round(float(getattr(p, "saldo_raw", 0.0) or 0.0), 2)
+                    saldo_deuda = round(float(getattr(p, "saldo_deuda", 0.0) or 0.0), 2)
+                    tel = str(getattr(p, "telefono", "") or "").strip()
+                    raw = getattr(p, "raw", {}) or {}
+                if not fid or not nombre:
+                    continue
+                cuit_clean = cuit_in if cuit_valido(cuit_in) else None
+                nom_norm = normalizar_texto(nombre)
+                raw_str = json.dumps(raw, ensure_ascii=False) if raw else None
+
+                c.execute("""
+                    INSERT INTO fudo_proveedores_cache (
+                        fudo_id, nombre, nombre_norm, cuit, saldo_raw, saldo_deuda, telefono, raw_json, actualizado
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(fudo_id) DO UPDATE SET
+                        nombre = excluded.nombre,
+                        nombre_norm = excluded.nombre_norm,
+                        cuit = COALESCE(excluded.cuit, fudo_proveedores_cache.cuit),
+                        saldo_raw = excluded.saldo_raw,
+                        saldo_deuda = excluded.saldo_deuda,
+                        telefono = excluded.telefono,
+                        raw_json = excluded.raw_json,
+                        actualizado = excluded.actualizado
+                """, (fid, nombre, nom_norm, cuit_clean, saldo_raw, saldo_deuda, tel, raw_str, ahora))
+                stats["cache_guardados"] += 1
+
+                # Alinear con proveedores_memoria (por CUIT primero, luego nombre normalizado)
+                row_mem = None
+                if cuit_clean:
+                    row_mem = c.execute(
+                        "SELECT * FROM proveedores_memoria WHERE cuit = ?",
+                        (cuit_clean,),
+                    ).fetchone()
+                if row_mem is None:
+                    for cand in c.execute("SELECT * FROM proveedores_memoria ORDER BY confirmado DESC, id").fetchall():
+                        if nom_norm and nom_norm in (
+                            normalizar_texto(cand["proveedor_fudo"]),
+                            normalizar_texto(cand["razon_social"]),
+                        ):
+                            row_mem = cand
+                            break
+
+                if row_mem is not None:
+                    nuevo_cuit = cuit_clean or row_mem["cuit"]
+                    if (row_mem["proveedor_fudo"] or "").strip() != nombre or (nuevo_cuit and not row_mem["cuit"]):
+                        c.execute(
+                            """UPDATE proveedores_memoria
+                               SET proveedor_fudo = ?, cuit = COALESCE(?, cuit), ultima_actualizacion = ?
+                               WHERE id = ?""",
+                            (nombre, nuevo_cuit, ahora, row_mem["id"]),
+                        )
+                        stats["memoria_actualizados"] += 1
+                else:
+                    c.execute(
+                        """INSERT INTO proveedores_memoria (
+                               cuit, razon_social, proveedor_fudo, categoria_habitual,
+                               caja_habitual, medio_pago_habitual, confirmado, ultima_actualizacion
+                           ) VALUES (?, ?, ?, NULL, NULL, NULL, 0, ?)""",
+                        (cuit_clean, nombre, nombre, ahora),
+                    )
+                    stats["memoria_nuevos"] += 1
+        return stats
+
+    def listar_proveedores_fudo_cache(self, filtro_texto: Optional[str] = None) -> List[Dict[str, Any]]:
+        query = "SELECT * FROM fudo_proveedores_cache WHERE 1=1"
+        params: List[Any] = []
+        if filtro_texto and filtro_texto.strip():
+            query += " AND (nombre_norm LIKE ? OR COALESCE(cuit, '') LIKE ?)"
+            t = normalizar_texto(filtro_texto)
+            params.extend([f"%{t}%", f"%{solo_digitos(filtro_texto) or filtro_texto.strip()}%"])
+        query += " ORDER BY saldo_deuda DESC, nombre ASC"
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(query, params).fetchall()]
+
+    def buscar_proveedor_fudo_cache(
+        self,
+        *,
+        nombre: Optional[str] = None,
+        cuit: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        d_cuit = solo_digitos(cuit)
+        with self._conn() as c:
+            if len(d_cuit) == 11:
+                r = c.execute(
+                    "SELECT * FROM fudo_proveedores_cache WHERE cuit = ? LIMIT 1",
+                    (d_cuit,),
+                ).fetchone()
+                if r:
+                    return dict(r)
+            norm = normalizar_texto(nombre)
+            if norm:
+                r = c.execute(
+                    "SELECT * FROM fudo_proveedores_cache WHERE nombre_norm = ? LIMIT 1",
+                    (norm,),
+                ).fetchone()
+                if r:
+                    return dict(r)
+        return None

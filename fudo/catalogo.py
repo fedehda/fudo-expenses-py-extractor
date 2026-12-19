@@ -1,7 +1,7 @@
 """Catálogos de la plantilla de Fudo (hoja Listas) y coincidencia aproximada."""
 import difflib
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import openpyxl
 
@@ -93,3 +93,23 @@ class CatalogoFudo:
 
     def proveedor_catalogo(self, nombre: Optional[str]) -> Tuple[Optional[str], float]:
         return mejor_coincidencia(nombre, self.proveedores)
+
+    def fusionar_proveedores(self, nombres: Iterable[str]) -> int:
+        """Agrega nombres oficiales sincronizados desde Fudo sin duplicar existentes."""
+        existentes = {normalizar_texto(p): p for p in self.proveedores if p}
+        agregados = 0
+        for raw in nombres or []:
+            nom = str(raw or "").strip()
+            norm = normalizar_texto(nom)
+            if not norm:
+                continue
+            if norm not in existentes:
+                existentes[norm] = nom
+                self.proveedores.append(nom)
+                agregados += 1
+            elif existentes[norm] != nom:
+                idx = self.proveedores.index(existentes[norm])
+                self.proveedores[idx] = nom
+                existentes[norm] = nom
+        self.proveedores.sort(key=str.lower)
+        return agregados

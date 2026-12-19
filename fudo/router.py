@@ -763,6 +763,33 @@ class RouterTickets:
         # C) Monto, saldos anteriores, anomalías de escala históricas y coherencia tributaria
         if info_saldo.alertas:
             alertas.extend(info_saldo.alertas)
+        # Conciliación de saldo de Cuenta Corriente contra el saldo sincronizado de Fudo
+        if (
+            info_saldo.es_cuenta_corriente
+            or info_saldo.saldo_anterior is not None
+            or info_saldo.saldo_actual is not None
+        ) and proveedor_final and proveedor_final != self.cfg.proveedor_desconocido:
+            prov_fudo = self.memoria.buscar_proveedor_fudo_cache(nombre=proveedor_final, cuit=cuit_clean)
+            if prov_fudo is not None:
+                saldo_fudo = float(prov_fudo.get("saldo_deuda") or 0.0)
+                saldo_ticket: Optional[float] = None
+                if info_saldo.saldo_anterior is not None:
+                    saldo_ticket = float(info_saldo.saldo_anterior)
+                elif info_saldo.saldo_actual is not None:
+                    saldo_ticket = max(0.0, round(float(info_saldo.saldo_actual) - monto_float, 2))
+                if saldo_ticket is not None:
+                    tol_saldo = max(100.0, round(saldo_fudo * 0.01, 2))
+                    dif_saldo = round(saldo_ticket - saldo_fudo, 2)
+                    if abs(dif_saldo) > tol_saldo:
+                        alertas.append(
+                            f"Saldo Cta. Cte. no coincide con Fudo para {proveedor_final}: "
+                            f"ticket indica ${saldo_ticket:,.2f} y Fudo registra ${saldo_fudo:,.2f} "
+                            f"(dif. ${dif_saldo:+,.2f})"
+                        )
+                    else:
+                        notas_auto.append(
+                            f"Saldo Cta. Cte. coincide con Fudo (${saldo_fudo:,.2f})"
+                        )
         if monto_float <= 0:
             alertas.append("Monto total es cero o ilegible")
         elif info_imp.alerta:

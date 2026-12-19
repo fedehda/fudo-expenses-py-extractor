@@ -86,6 +86,32 @@ class _MockFudoHandler(BaseHTTPRequestHandler):
                     ]
                 },
             )
+        if self.path.startswith("/v1alpha1/providers"):
+            return self._send(
+                200,
+                {
+                    "data": [
+                        {
+                            "type": "provider",
+                            "id": "pr-1",
+                            "attributes": {
+                                "name": "Abuelo Francisco SA",
+                                "providerHouseAccountBalance": -120000,
+                                "phone": "3874123456",
+                            },
+                        },
+                        {
+                            "type": "provider",
+                            "id": "pr-2",
+                            "attributes": {
+                                "name": "Salta Refrescos",
+                                "providerHouseAccountBalance": 0,
+                                "taxId": "30-50000173-5",
+                            },
+                        },
+                    ]
+                },
+            )
         return self._send(404, {"error": "not found"})
 
     def do_PATCH(self):
@@ -130,6 +156,14 @@ def test_fudo_api_jwt_get_patch_y_403_local_http():
 
         r_403 = cli.actualizar_item_stock("product", "p403", stock=5.0)
         assert r_403.ok is False and r_403.sin_permiso_escritura is True and r_403.http_status == 403
+
+        provs = cli.listar_proveedores()
+        assert len(provs) == 2
+        p_ab = next(p for p in provs if p.fudo_id == "pr-1")
+        assert p_ab.nombre == "Abuelo Francisco SA"
+        assert p_ab.saldo_deuda == 120000.0
+        p_sr = next(p for p in provs if p.fudo_id == "pr-2")
+        assert p_sr.cuit == "30500001735" and p_sr.saldo_deuda == 0.0
     finally:
         server.shutdown()
         server.server_close()
@@ -328,3 +362,97 @@ def test_ui_sidebar_inventario_config_headless_tk():
             root.destroy()
         except tk.TclError:
             pass
+
+
+def test_sync_proveedores_y_alerta_saldo_cta_cte_en_router():
+    from datetime import date
+    from PIL import Image
+    from fudo.catalogo import CatalogoFudo
+    from fudo.esquema import ExtraccionComprobante, TipoDocumento
+    from fudo.extractores import ResultadoIA
+    from fudo.router import RouterTickets
+
+    class _MotorMock:
+        disponible = True
+
+        def __init__(self, exts):
+            self._exts = list(exts)
+            self._idx = 0
+
+        def extraer(self, datos, mime, prompt):
+            e = self._exts[min(self._idx, len(self._exts) - 1)]
+            self._idx += 1
+            return ResultadoIA(extraccion=e, motor="GEMINI:mock")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        mem = Memoria(tmp / "prov_sync.db")
+        cat = CatalogoFudo()
+        api = ClienteFudoAPI(mock_mode=True)
+
+        # Hábitos locales previos deben preservarse al sincronizar nombres desde Fudo
+        mem.guardar_proveedor(
+            cuit=None,
+            razon_social="abuelo francisco",
+            proveedor_fudo="abuelo francisco",
+            categoria="Panadería",
+            caja="Principal",
+            medio_pago="Cta. Cte.",
+            confirmado=True,
+        )
+
+        provs = api.listar_proveedores()
+        stats = mem.sincronizar_cache_proveedores(provs)
+        assert stats["cache_guardados"] == 5
+        assert stats["memoria_actualizados"] >= 1
+        cat.fusionar_proveedores([p.nombre for p in provs])
+        assert "Abuelo Francisco" in cat.proveedores
+
+        mem_ab = mem.buscar_por_nombre("Abuelo Francisco")
+        assert mem_ab["proveedor_fudo"] == "Abuelo Francisco"
+        assert mem_ab["categoria_habitual"] == "Panadería"
+        assert mem_ab["medio_pago_habitual"] == "Cta. Cte."
+
+        hoy = date.today().isoformat()
+        img1 = tmp / "cc_dif.jpg"
+        img2 = tmp / "cc_ok.jpg"
+        Image.new("RGB", (60, 60), color=(230, 230, 230)).save(img1, format="JPEG")
+        Image.new("RGB", (60, 60), color=(210, 210, 210)).save(img2, format="JPEG")
+
+        # 1. Ticket indica saldo anterior $150.000 pero Fudo tiene $120.000 -> alerta de discrepancia
+        ext_dif = ExtraccionComprobante(
+            tipo_documento=TipoDocumento.remito,
+            tiene_nombre_emisor=True,
+            razon_social="Abuelo Francisco",
+            fecha_emision=hoy,
+            tipo_comprobante="Remito",
+            numero_comprobante="0001-00001001",
+            monto_total=50000.0,
+            es_cuenta_corriente=True,
+            saldo_anterior=150000.0,
+            saldo_actual=200000.0,
+            articulos=[Articulo(descripcion="Pan mignon", importe=50000.0)],
+        )
+        # 2. Ticket indica saldo anterior $120.000 igual a Fudo -> sin alerta de discrepancia
+        ext_ok = ExtraccionComprobante(
+            tipo_documento=TipoDocumento.remito,
+            tiene_nombre_emisor=True,
+            razon_social="Abuelo Francisco",
+            fecha_emision=hoy,
+            tipo_comprobante="Remito",
+            numero_comprobante="0001-00001002",
+            monto_total=50000.0,
+            es_cuenta_corriente=True,
+            saldo_anterior=120000.0,
+            saldo_actual=170000.0,
+            articulos=[Articulo(descripcion="Pan mignon", importe=50000.0)],
+        )
+
+        router = RouterTickets(catalogo=cat, memoria=mem, motor_ia=_MotorMock([ext_dif, ext_ok]))
+        r1 = router.procesar(img1, lote_id="l_cc")
+        assert r1.estado == "REVISAR"
+        assert any("no coincide con Fudo" in m for m in r1.motivos)
+
+        r2 = router.procesar(img2, lote_id="l_cc")
+        assert all("no coincide con Fudo" not in m for m in r2.motivos)
+        assert any("coincide con Fudo" in n for n in r2.notas_automatizacion)

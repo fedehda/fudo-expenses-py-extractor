@@ -243,6 +243,7 @@ class FudoExtractorGUI:
             base_dir=self.base_dir,
             on_badges_cambiados=self._actualizar_badges_sidebar,
             on_abrir_config_fudo=lambda: self.sidebar.seleccionar("config_fudo", notificar=True),
+            on_proveedores_sincronizados=self._on_proveedores_fudo_sincronizados,
         )
         self.tab_reglas = TabReglasExcepciones(
             self.content_frame,
@@ -309,6 +310,23 @@ class FudoExtractorGUI:
     def _ir_y_sincronizar_fudo(self):
         self.sidebar.seleccionar("inventario", notificar=True)
         self.tab_inventario.sincronizar_desde_fudo_async()
+
+    def _on_proveedores_fudo_sincronizados(self, nombres: List[str]):
+        self.catalogo.fusionar_proveedores(nombres)
+        if hasattr(self, "combo_lote_prov"):
+            actual = self.var_fijar_prov.get()
+            opciones = ["(Automático - detectar de cada ticket)"] + sorted(
+                set(self.catalogo.proveedores) | set(self.memoria.listar_nombres_proveedores()),
+                key=str.lower,
+            )
+            self.combo_lote_prov["values"] = opciones
+            if actual in opciones:
+                self.var_fijar_prov.set(actual)
+        if hasattr(self, "_cargar_lista_entrenamiento"):
+            try:
+                self._cargar_lista_entrenamiento()
+            except Exception:
+                pass
 
     def _actualizar_pill_fudo(self):
         if not hasattr(self, "btn_fudo_estado"):

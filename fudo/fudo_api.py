@@ -33,6 +33,18 @@ class ItemFudoStock:
 
 
 @dataclass
+class ProveedorFudo:
+    """Representación normalizada de un proveedor y su saldo de cuenta corriente en Fudo."""
+    fudo_id: str
+    nombre: str
+    cuit: Optional[str] = None
+    saldo_raw: float = 0.0
+    saldo_deuda: float = 0.0
+    telefono: str = ""
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ResultadoConexionFudo:
     ok: bool
     modo: str               # "real" | "mock" | "sin_credenciales" | "error"
@@ -175,6 +187,55 @@ def _crear_mock_catalogo() -> List[ItemFudoStock]:
     ]
 
 
+def _crear_mock_proveedores() -> List[ProveedorFudo]:
+    """Proveedores simulados con saldos de cuenta corriente (negativo en Fudo = deuda)."""
+    return [
+        ProveedorFudo("prov-1", "Abuelo Francisco", cuit=None, saldo_raw=-120000.0, saldo_deuda=120000.0, telefono="3874123456"),
+        ProveedorFudo("prov-2", "Salta Refrescos (Coca-Cola)", cuit="30500001735", saldo_raw=0.0, saldo_deuda=0.0, telefono="3874000222"),
+        ProveedorFudo("prov-3", "Verdulería Central", cuit=None, saldo_raw=-45000.0, saldo_deuda=45000.0, telefono="3874555666"),
+        ProveedorFudo("prov-4", "Lácteos del Norte", cuit="20111111112", saldo_raw=-82500.0, saldo_deuda=82500.0, telefono="3874777888"),
+        ProveedorFudo("prov-5", "Mayorista Norte", cuit=None, saldo_raw=0.0, saldo_deuda=0.0, telefono=""),
+    ]
+
+
+def _normalizar_proveedor_jsonapi(item: Dict[str, Any]) -> Optional[ProveedorFudo]:
+    fid = str(item.get("id") or "").strip()
+    if not fid:
+        return None
+    attrs = item.get("attributes") or item
+    nombre = str(_extraer_attr(attrs, "name", "nombre", default="") or "").strip()
+    if not nombre:
+        return None
+    cuit_raw = _extraer_attr(attrs, "taxId", "cuit", "identificationNumber", "tax_id", default=None)
+    cuit_dig = re.sub(r"\D+", "", str(cuit_raw or ""))
+    cuit_val = cuit_dig if len(cuit_dig) == 11 else None
+    telefono = str(_extraer_attr(attrs, "phone", "telephone", "telefono", default="") or "").strip()
+
+    # Convención de Fudo (verificada en fudo-balances-pwa):
+    # En providerHouseAccountBalance un valor negativo indica deuda a favor del proveedor.
+    has_house_bal = "providerHouseAccountBalance" in attrs and attrs["providerHouseAccountBalance"] is not None
+    raw_bal = _a_float(
+        attrs.get("providerHouseAccountBalance") if has_house_bal else attrs.get("balance", 0.0),
+        0.0,
+    )
+    if raw_bal < 0:
+        deuda = round(abs(raw_bal), 2)
+    elif raw_bal > 0 and not has_house_bal:
+        deuda = round(raw_bal, 2)
+    else:
+        deuda = 0.0
+
+    return ProveedorFudo(
+        fudo_id=fid,
+        nombre=nombre,
+        cuit=cuit_val,
+        saldo_raw=raw_bal,
+        saldo_deuda=deuda,
+        telefono=telefono,
+        raw=item,
+    )
+
+
 def _extraer_attr(attrs: Dict[str, Any], *claves: str, default: Any = None) -> Any:
     for k in claves:
         if k in attrs and attrs[k] is not None:
@@ -295,6 +356,7 @@ class ClienteFudoAPI:
         self._token_exp: float = 0.0
         self._cred_sig: str = ""
         self._mock_items: List[ItemFudoStock] = _crear_mock_catalogo()
+        self._mock_proveedores: List[ProveedorFudo] = _crear_mock_proveedores()
 
     @property
     def tiene_credenciales(self) -> bool:
@@ -496,6 +558,18 @@ class ClienteFudoAPI:
                 continue
             items.append(norm)
         return items
+
+    def listar_proveedores(self) -> List[ProveedorFudo]:
+        """Lista proveedores de Fudo con nombre oficial, CUIT (si figura) y saldo de cuenta corriente."""
+        if self.mock_mode:
+            return list(self._mock_proveedores)
+        data, _ = self._get_paginado("providers", page_size=250)
+        res: List[ProveedorFudo] = []
+        for raw in data:
+            p = _normalizar_proveedor_jsonapi(raw)
+            if p is not None:
+                res.append(p)
+        return res
 
     def listar_inventario_completo(self, *, solo_con_stock: bool = False) -> Tuple[List[ItemFudoStock], List[str]]:
         """Trae ingredientes y productos de Fudo; devuelve (items, advertencias)."""

@@ -160,6 +160,7 @@ class TabInventarioFudo(ttk.Frame):
         base_dir: Path,
         on_badges_cambiados: Optional[Callable[[], None]] = None,
         on_abrir_config_fudo: Optional[Callable[[], None]] = None,
+        on_proveedores_sincronizados: Optional[Callable[[List[str]], None]] = None,
     ):
         super().__init__(parent)
         self.memoria = memoria
@@ -167,6 +168,7 @@ class TabInventarioFudo(ttk.Frame):
         self.base_dir = Path(base_dir)
         self.on_badges_cambiados = on_badges_cambiados
         self.on_abrir_config_fudo = on_abrir_config_fudo
+        self.on_proveedores_sincronizados = on_proveedores_sincronizados
 
         self._sincronizando = False
         self._aplicando_patch = False
@@ -227,16 +229,19 @@ class TabInventarioFudo(ttk.Frame):
         self.sub_mapeo = ttk.Frame(self.sub_nb)
         self.sub_patch = ttk.Frame(self.sub_nb)
         self.sub_conteo = ttk.Frame(self.sub_nb)
+        self.sub_proveedores = ttk.Frame(self.sub_nb)
 
         self.sub_nb.add(self.sub_stock, text="📦 Stock y Reposición")
         self.sub_nb.add(self.sub_mapeo, text="🔗 Vincular Artículos")
         self.sub_nb.add(self.sub_patch, text="🔄 Actualizar desde Facturas (PATCH)")
         self.sub_nb.add(self.sub_conteo, text="📋 Conteo Físico y Merma")
+        self.sub_nb.add(self.sub_proveedores, text="🏢 Proveedores y Saldos")
 
         self._construir_sub_stock()
         self._construir_sub_mapeo()
         self._construir_sub_patch()
         self._construir_sub_conteo()
+        self._construir_sub_proveedores()
 
     # ------------------------------------------------------------------ SUB 1: Stock & Reposición
     def _construir_sub_stock(self):
@@ -457,6 +462,78 @@ class TabInventarioFudo(ttk.Frame):
         self.tree_conteos.pack(side="left", fill="both", expand=True)
         sy.pack(side="right", fill="y")
 
+    # ------------------------------------------------------------------ SUB 5: Proveedores y Saldos Cta. Cte.
+    def _construir_sub_proveedores(self):
+        f = self.sub_proveedores
+        bar = ttk.Frame(f, padding=6)
+        bar.pack(fill="x")
+
+        ttk.Label(bar, text="Buscar proveedor / CUIT:").pack(side="left")
+        self.var_prov_fudo_buscar = tk.StringVar()
+        self.var_prov_fudo_buscar.trace_add("write", lambda *_: self._refrescar_proveedores_fudo())
+        ttk.Entry(bar, textvariable=self.var_prov_fudo_buscar, width=26).pack(side="left", padx=(4, 12))
+
+        self.lbl_total_deuda_fudo = tk.Label(
+            bar,
+            text="Deuda Cta. Cte. total: $0.00",
+            bg="#F8F9F9",
+            fg="#1B4F72",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_total_deuda_fudo.pack(side="right", padx=6)
+
+        cont = ttk.Frame(f, padding=(6, 0, 6, 6))
+        cont.pack(fill="both", expand=True)
+
+        cols = ("fudo_id", "nombre", "cuit", "telefono", "saldo_deuda", "actualizado")
+        self.tree_provs_fudo = ttk.Treeview(cont, columns=cols, show="headings", selectmode="browse")
+        for cid, tit, w, anc in (
+            ("fudo_id", "ID Fudo", 90, "center"),
+            ("nombre", "Nombre Oficial en Fudo", 260, "w"),
+            ("cuit", "CUIT", 130, "center"),
+            ("telefono", "Teléfono", 130, "center"),
+            ("saldo_deuda", "Saldo Deuda Cta. Cte.", 150, "e"),
+            ("actualizado", "Últ. Sync", 145, "center"),
+        ):
+            self.tree_provs_fudo.heading(cid, text=tit)
+            self.tree_provs_fudo.column(cid, width=w, anchor=anc)
+        self.tree_provs_fudo.tag_configure("deuda", foreground="#922B21", background="#FDEDEC")
+        self.tree_provs_fudo.tag_configure("sin_deuda", foreground="#1E8449")
+
+        sy = ttk.Scrollbar(cont, orient="vertical", command=self.tree_provs_fudo.yview)
+        self.tree_provs_fudo.configure(yscrollcommand=sy.set)
+        self.tree_provs_fudo.pack(side="left", fill="both", expand=True)
+        sy.pack(side="right", fill="y")
+
+    def _refrescar_proveedores_fudo(self):
+        if not hasattr(self, "tree_provs_fudo"):
+            return
+        for it in self.tree_provs_fudo.get_children():
+            self.tree_provs_fudo.delete(it)
+        filas = self.memoria.listar_proveedores_fudo_cache(self.var_prov_fudo_buscar.get())
+        total_deuda = 0.0
+        for p in filas:
+            deuda = float(p.get("saldo_deuda") or 0.0)
+            total_deuda += deuda
+            tag = "deuda" if deuda > 0 else "sin_deuda"
+            self.tree_provs_fudo.insert(
+                "",
+                "end",
+                iid=str(p["fudo_id"]),
+                values=(
+                    p["fudo_id"],
+                    p["nombre"],
+                    p.get("cuit") or "-",
+                    p.get("telefono") or "-",
+                    f"${deuda:,.2f}" if deuda > 0 else "$0.00",
+                    str(p.get("actualizado") or "").replace("T", " "),
+                ),
+                tags=(tag,),
+            )
+        self.lbl_total_deuda_fudo.configure(
+            text=f"Proveedores: {len(filas)} | Deuda Cta. Cte. total: ${total_deuda:,.2f}"
+        )
+
     # ------------------------------------------------------------------ Sincronización & Refresh
     def sincronizar_desde_fudo_async(self):
         if self._sincronizando:
@@ -479,21 +556,33 @@ class TabInventarioFudo(ttk.Frame):
             try:
                 items, advs = self.fudo_api.listar_inventario_completo(solo_con_stock=False)
                 self.memoria.sincronizar_cache_inventario(items)
-                msg = f"{len(items)} ítems sincronizados"
+
+                nombres_provs: List[str] = []
+                stats_p = {"cache_guardados": 0, "memoria_actualizados": 0, "memoria_nuevos": 0}
+                try:
+                    provs = self.fudo_api.listar_proveedores()
+                    stats_p = self.memoria.sincronizar_cache_proveedores(provs)
+                    nombres_provs = [p.nombre for p in provs if p.nombre]
+                except Exception as exc_p:
+                    advs.append(f"Proveedores no disponibles: {exc_p}")
+
+                msg = f"{len(items)} ítems · {stats_p['cache_guardados']} prov."
                 if self.fudo_api.mock_mode:
                     msg += " (Mock)"
                 if advs:
-                    msg += f" — aviso: {advs[0][:60]}"
-                self.after(0, lambda: self._on_sync_ok(msg))
+                    msg += f" — aviso: {advs[0][:50]}"
+                self.after(0, lambda: self._on_sync_ok(msg, nombres_provs))
             except Exception as exc:
                 self.after(0, lambda e=exc: self._on_sync_err(str(e)))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_sync_ok(self, msg: str):
+    def _on_sync_ok(self, msg: str, nombres_provs: Optional[List[str]] = None):
         self._sincronizando = False
         self.btn_sync.configure(state="normal")
         self.lbl_sync_info.configure(text=msg, fg="#1E8449")
+        if nombres_provs and self.on_proveedores_sincronizados:
+            self.on_proveedores_sincronizados(nombres_provs)
         self.refrescar_todo()
 
     def _on_sync_err(self, err: str):
@@ -509,6 +598,7 @@ class TabInventarioFudo(ttk.Frame):
         self._refrescar_mapeo()
         self._refrescar_patch()
         self._refrescar_conteos()
+        self._refrescar_proveedores_fudo()
         if self.on_badges_cambiados:
             self.on_badges_cambiados()
 
