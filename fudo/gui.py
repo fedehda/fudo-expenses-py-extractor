@@ -236,6 +236,7 @@ class FudoExtractorGUI:
             memoria=self.memoria,
             catalogo=self.catalogo,
             base_dir=self.base_dir,
+            fudo_api=self.fudo_api,
             on_historial_cambiado=self._on_datos_actualizados,
         )
         self.tab_inventario = TabInventarioFudo(
@@ -592,6 +593,13 @@ class FudoExtractorGUI:
         router = RouterTickets(catalogo=self.catalogo, memoria=self.memoria, motor_ia=self.motor_ia)
         contexto_lote = crear_contexto_lote(self.memoria, archivos=archivos, cfg=Config)
         lote_id = f"gui_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        self.memoria.iniciar_lote(
+            lote_id,
+            origen="gui",
+            dir_in=str(dir_in),
+            dir_out=str(dir_out),
+            archivos_total=len(archivos),
+        )
 
         filas_gastos = []
         filas_revisar = []
@@ -697,6 +705,8 @@ class FudoExtractorGUI:
                 except Exception as e:
                     self.root.after(0, self._log, f"    [!] Error al archivar {arch.name}: {e}\n", "dim")
 
+            self.memoria.actualizar_progreso_lote(lote_id, archivos_procesados=idx)
+
         # Generar Excel final
         ruta_excel_salida = None
         if filas_gastos or filas_revisar:
@@ -710,6 +720,11 @@ class FudoExtractorGUI:
 
             msg_fin = f"\n[OK] Excel generado con éxito:\n     {ruta_excel_salida}\n"
             self.root.after(0, self._log, msg_fin, "ok")
+
+        self.memoria.finalizar_lote(
+            lote_id,
+            ruta_excel=str(ruta_excel_salida) if ruta_excel_salida else None,
+        )
 
         res_corr, huecos_rec = resumen_correlatividad_lote(self.memoria, contexto_lote)
         if res_corr:
@@ -760,6 +775,68 @@ class FudoExtractorGUI:
                 self._cargar_alertas()
             messagebox.showinfo("Proceso Finalizado",
                                 f"Lote completado con éxito.\nExcel generado en:\n{ruta_excel.name}")
+
+    def _verificar_lote_incompleto(self):
+        lote = self.memoria.obtener_ultimo_lote_incompleto()
+        if not lote:
+            return
+        lote_id = str(lote["lote_id"])
+        guardados = int(lote.get("comprobantes_guardados") or 0)
+        if guardados <= 0:
+            self.memoria.descartar_lote_incompleto(lote_id)
+            return
+
+        proc = int(lote.get("archivos_procesados") or 0)
+        total = int(lote.get("archivos_total") or 0)
+        resp = messagebox.askyesnocancel(
+            "Trabajo sin guardar del último lote",
+            f"Se detectó un lote anterior que no llegó a completarse:\n\n"
+            f"  • Lote: {lote_id}\n"
+            f"  • Progreso: {proc} de {total} archivo(s)\n"
+            f"  • Comprobantes guardados en memoria.db: {guardados}\n\n"
+            f"¿Querés generar ahora el Excel con los comprobantes recuperados?\n\n"
+            f"  • Sí: Exportar Excel recuperado\n"
+            f"  • No: Descartar aviso (los tickets siguen en Historial)\n"
+            f"  • Cancelar: Recordar la próxima vez",
+            parent=self.root,
+        )
+        if resp is None:
+            return
+        if resp is False:
+            self.memoria.descartar_lote_incompleto(lote_id)
+            return
+
+        comps = self.memoria.listar_comprobantes_lote(lote_id)
+        if not comps:
+            self.memoria.descartar_lote_incompleto(lote_id)
+            return
+
+        filas_gastos = TabHistorialCalendario._comprobantes_a_filas_excel(list(reversed(comps)))
+        dir_out_raw = str(lote.get("dir_out") or "").strip()
+        dir_out = Path(dir_out_raw) if dir_out_raw else (self.base_dir / "output_fudo")
+        dir_out.mkdir(parents=True, exist_ok=True)
+        destino = dir_out / f"Gastos_Recuperado_{lote_id}_{datetime.now().strftime('%H%M%S')}.xlsx"
+
+        gestor = GestorExcel(template_path=self.base_dir / "Plantilla-Gastos.xlsx", catalogo=self.catalogo)
+        wb = gestor.crear_workbook(destino)
+        gestor.escribir_lote(wb, filas_gastos, [])
+        wb.save(destino)
+        wb.close()
+
+        self.memoria.finalizar_lote(lote_id, ruta_excel=str(destino), estado="EXCEL_RECUPERADO")
+        self.ultimo_excel_generado = destino
+        if hasattr(self, "btn_abrir_excel"):
+            self.btn_abrir_excel.configure(state="normal")
+        if hasattr(self, "tab_historial"):
+            self.tab_historial.refrescar()
+
+        if messagebox.askyesno(
+            "Lote recuperado",
+            f"Se exportaron {len(filas_gastos)} comprobante(s) recuperado(s) a:\n{destino.name}\n\n"
+            f"¿Deseás abrir el archivo ahora?",
+            parent=self.root,
+        ):
+            os.startfile(destino)
 
     def _abrir_carpeta_salida(self):
         d = Path(self.var_dir_out.get())

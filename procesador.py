@@ -260,6 +260,14 @@ def main():
     memoria = Memoria(BASE_DIR / "memoria.db")
     print(f"[*] Memoria SQLite activa: {memoria.db_path.name}")
 
+    lote_inc = memoria.obtener_ultimo_lote_incompleto()
+    if lote_inc and int(lote_inc.get("comprobantes_guardados") or 0) > 0:
+        print(
+            f"[!] Aviso: el lote anterior '{lote_inc['lote_id']}' no terminó "
+            f"({lote_inc['comprobantes_guardados']} comprobante(s) guardados en memoria.db)."
+        )
+        print("    Podés recuperarlos abriendo la GUI o desde 'Historial y Calendario'.")
+
     motor_ia = MotorIA(modelo=args.model)
     print(f"[*] Motores: {motor_ia.descripcion()}")
     if easyocr_disponible():
@@ -276,6 +284,13 @@ def main():
     archivos_pendientes = []
     total_monto = 0.0
     lote_id = f"lote_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    memoria.iniciar_lote(
+        lote_id,
+        origen="cli",
+        dir_in=str(dir_input),
+        dir_out=str(dir_output),
+        archivos_total=len(archivos),
+    )
 
     # Mapeo de resultados para posible renombrado: {Path: (fecha, proveedor, nro_comp)}
     info_archivos = {}
@@ -343,8 +358,11 @@ def main():
 
         except Exception as e:
             print(f"    [!] Error inesperado al procesar {arch.name}: {e}")
+        finally:
+            memoria.actualizar_progreso_lote(lote_id, archivos_procesados=idx)
 
     if not filas_gastos:
+        memoria.finalizar_lote(lote_id, ruta_excel=None)
         if archivos_pendientes:
             print(f"\n[i] Todos los comprobantes ({len(archivos_pendientes)}) quedaron en cola de pendientes.")
             print("    Se intentarán nuevamente cuando haya conexión a internet.")
@@ -362,6 +380,7 @@ def main():
     gestor.escribir_lote(wb, filas_gastos, filas_revisar, filas_impuestos=filas_impuestos)
     wb.save(salida_excel)
     wb.close()
+    memoria.finalizar_lote(lote_id, ruta_excel=str(salida_excel))
 
     print("\n" + "=" * 65)
     print("                    RESUMEN DEL PROCESO")

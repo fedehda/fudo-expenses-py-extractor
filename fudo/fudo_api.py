@@ -1,6 +1,6 @@
 """Cliente para la API pública de Fudo POS (JSON:API v1alpha1 + Auth JWT) y modo Mock offline."""
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 import json
 from pathlib import Path
 import re
@@ -41,6 +41,21 @@ class ProveedorFudo:
     saldo_raw: float = 0.0
     saldo_deuda: float = 0.0
     telefono: str = ""
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class GastoFudo:
+    """Representación normalizada de un gasto / comprobante cargado en Fudo."""
+    fudo_id: str
+    fecha_iso: str
+    monto: float
+    proveedor_id: Optional[str] = None
+    proveedor_nombre: str = ""
+    numero_comprobante: str = ""
+    categoria: str = ""
+    descripcion: str = ""
+    estado: str = ""
     raw: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -236,6 +251,189 @@ def _normalizar_proveedor_jsonapi(item: Dict[str, Any]) -> Optional[ProveedorFud
     )
 
 
+def _extraer_fecha_iso(valor: Any) -> str:
+    txt = str(valor or "").strip()
+    if not txt:
+        return ""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", txt)
+    if m:
+        return m.group(1)
+    m_ar = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})", txt)
+    if m_ar:
+        d, mo, y = int(m_ar.group(1)), int(m_ar.group(2)), int(m_ar.group(3))
+        try:
+            return date(y, mo, d).isoformat()
+        except ValueError:
+            return ""
+    return ""
+
+
+def _normalizar_nro_comp(valor: Any) -> str:
+    dig = re.sub(r"\D+", "", str(valor or ""))
+    if not dig:
+        return ""
+    return dig.lstrip("0") or "0"
+
+
+def _normalizar_prov_cmp(valor: Any) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", " ", str(valor or "").lower())).strip()
+
+
+def _crear_mock_gastos() -> List[GastoFudo]:
+    """Gastos simulados para probar conciliación en modo Mock."""
+    hoy_iso = date.today().isoformat()
+    return [
+        GastoFudo("exp-1", hoy_iso, 45000.0, "prov-1", "Abuelo Francisco", "0001-00001234", "Compras y proveedores", "Mock"),
+        GastoFudo("exp-2", hoy_iso, 18500.0, "prov-2", "Salta Refrescos (Coca-Cola)", "0002-00005678", "Bebidas", "Mock"),
+    ]
+
+
+def _normalizar_gasto_jsonapi(
+    item: Dict[str, Any],
+    incluidos_map: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
+) -> Optional[GastoFudo]:
+    fid = str(item.get("id") or "").strip()
+    if not fid:
+        return None
+    attrs = item.get("attributes") or item
+    rels = item.get("relationships") or {}
+    incl = incluidos_map or {}
+
+    fecha_raw = _extraer_attr(attrs, "date", "expenseDate", "expense_date", "createdAt", "created_at", default="")
+    fecha_iso = _extraer_fecha_iso(fecha_raw)
+    monto = round(_a_float(_extraer_attr(attrs, "amount", "total", "monto", default=0.0), 0.0), 2)
+    nro = str(_extraer_attr(attrs, "receiptNumber", "receipt_number", "number", "numero", default="") or "").strip()
+    desc = str(_extraer_attr(attrs, "description", "comment", "detail", "notes", default="") or "").strip()
+    estado = str(_extraer_attr(attrs, "status", "state", default="") or "").strip()
+
+    prov_id: Optional[str] = None
+    prov_nom = ""
+    rel_prov = ((rels.get("provider") or {}).get("data")) or {}
+    if isinstance(rel_prov, dict) and rel_prov.get("id"):
+        prov_id = str(rel_prov["id"]).strip()
+        p_tipo = str(rel_prov.get("type") or "provider").lower()
+        for k_tipo in (p_tipo, "provider", "providers"):
+            obj = incl.get((k_tipo, prov_id))
+            if obj:
+                prov_nom = str((obj.get("attributes") or {}).get("name") or "").strip()
+                break
+    if not prov_nom:
+        prov_nom = str(_extraer_attr(attrs, "providerName", "provider_name", default="") or "").strip()
+
+    cat_nom = ""
+    rel_cat = ((rels.get("expenseCategory") or rels.get("expense-category") or {}).get("data")) or {}
+    if isinstance(rel_cat, dict) and rel_cat.get("id"):
+        cid = str(rel_cat["id"]).strip()
+        c_tipo = str(rel_cat.get("type") or "expense-category").lower()
+        for k_tipo in (c_tipo, "expense-category", "expensecategory", "expense-categories", "expensecategories"):
+            obj = incl.get((k_tipo, cid))
+            if obj:
+                cat_nom = str((obj.get("attributes") or {}).get("name") or "").strip()
+                break
+
+    return GastoFudo(
+        fudo_id=fid,
+        fecha_iso=fecha_iso,
+        monto=monto,
+        proveedor_id=prov_id,
+        proveedor_nombre=prov_nom,
+        numero_comprobante=nro,
+        categoria=cat_nom,
+        descripcion=desc,
+        estado=estado,
+        raw=item,
+    )
+
+
+def conciliar_comprobantes_con_fudo(
+    locales: List[Dict[str, Any]],
+    fudo_gastos: List[GastoFudo],
+    *,
+    tolerancia_monto: float = 1.0,
+    tolerancia_dias: int = 1,
+) -> Dict[str, Any]:
+    """Cruza comprobantes locales (memoria.db) contra gastos obtenidos de Fudo API.
+
+    Devuelve dict con listas:
+      - 'coincidentes': [{'local': ..., 'fudo': GastoFudo, 'motivo': str}, ...]
+      - 'faltantes': [local_dict, ...] (no encontrados en Fudo)
+      - 'solo_en_fudo': [GastoFudo, ...] (presentes en Fudo sin par local)
+    """
+    def _parse_iso(val: str) -> Optional[date]:
+        s = _extraer_fecha_iso(val)
+        if not s:
+            return None
+        try:
+            return date.fromisoformat(s)
+        except ValueError:
+            return None
+
+    usados_fudo = set()
+    coincidentes: List[Dict[str, Any]] = []
+    faltantes: List[Dict[str, Any]] = []
+
+    for loc in locales:
+        loc_monto = round(float(loc.get("monto") or 0.0), 2)
+        loc_fecha = _parse_iso(loc.get("fecha_iso") or loc.get("fecha") or "")
+        loc_nro = _normalizar_nro_comp(loc.get("numero_norm") or loc.get("numero_comprobante") or "")
+        loc_prov = _normalizar_prov_cmp(loc.get("proveedor_display") or loc.get("proveedor_nombre") or "")
+
+        mejor_idx: Optional[int] = None
+        mejor_puntaje = 0
+        mejor_motivo = ""
+
+        for idx, fg in enumerate(fudo_gastos):
+            if idx in usados_fudo:
+                continue
+            diff_monto = abs(loc_monto - fg.monto)
+            fg_fecha = _parse_iso(fg.fecha_iso)
+            diff_dias = abs((loc_fecha - fg_fecha).days) if (loc_fecha and fg_fecha) else None
+            fg_nro = _normalizar_nro_comp(fg.numero_comprobante)
+            fg_prov = _normalizar_prov_cmp(fg.proveedor_nombre)
+
+            nro_match = bool(loc_nro and fg_nro and (loc_nro == fg_nro or loc_nro.endswith(fg_nro) or fg_nro.endswith(loc_nro)))
+            monto_match = diff_monto <= tolerancia_monto
+            fecha_match = diff_dias is not None and diff_dias <= tolerancia_dias
+            prov_match = bool(loc_prov and fg_prov and (loc_prov in fg_prov or fg_prov in loc_prov))
+
+            puntaje = 0
+            motivo = ""
+            if nro_match and monto_match:
+                puntaje = 100
+                motivo = "número y monto"
+            elif nro_match and fecha_match:
+                puntaje = 90
+                motivo = "número y fecha"
+            elif monto_match and fecha_match and prov_match:
+                puntaje = 80
+                motivo = "proveedor, fecha y monto"
+            elif monto_match and fecha_match:
+                puntaje = 60
+                motivo = "fecha y monto"
+
+            if puntaje > mejor_puntaje:
+                mejor_puntaje = puntaje
+                mejor_idx = idx
+                mejor_motivo = motivo
+
+        if mejor_idx is not None:
+            usados_fudo.add(mejor_idx)
+            coincidentes.append({
+                "local": loc,
+                "fudo": fudo_gastos[mejor_idx],
+                "motivo": mejor_motivo,
+            })
+        else:
+            faltantes.append(loc)
+
+    solo_en_fudo = [fg for idx, fg in enumerate(fudo_gastos) if idx not in usados_fudo]
+    return {
+        "coincidentes": coincidentes,
+        "faltantes": faltantes,
+        "solo_en_fudo": solo_en_fudo,
+    }
+
+
 def _extraer_attr(attrs: Dict[str, Any], *claves: str, default: Any = None) -> Any:
     for k in claves:
         if k in attrs and attrs[k] is not None:
@@ -357,6 +555,7 @@ class ClienteFudoAPI:
         self._cred_sig: str = ""
         self._mock_items: List[ItemFudoStock] = _crear_mock_catalogo()
         self._mock_proveedores: List[ProveedorFudo] = _crear_mock_proveedores()
+        self._mock_gastos: List[GastoFudo] = _crear_mock_gastos()
 
     @property
     def tiene_credenciales(self) -> bool:
@@ -570,6 +769,46 @@ class ClienteFudoAPI:
             if p is not None:
                 res.append(p)
         return res
+
+    def listar_gastos(
+        self,
+        *,
+        desde_iso: Optional[str] = None,
+        hasta_iso: Optional[str] = None,
+        max_paginas: int = 10,
+    ) -> List[GastoFudo]:
+        """Lista gastos / comprobantes cargados en Fudo filtrando opcionalmente por rango YYYY-MM-DD."""
+        if self.mock_mode:
+            res_mock = list(self._mock_gastos)
+            if desde_iso:
+                res_mock = [g for g in res_mock if not g.fecha_iso or g.fecha_iso >= desde_iso]
+            if hasta_iso:
+                res_mock = [g for g in res_mock if not g.fecha_iso or g.fecha_iso <= hasta_iso]
+            return res_mock
+
+        data, incl = self._get_paginado(
+            "expenses?include=provider,expenseCategory",
+            page_size=250,
+            max_paginas=max_paginas,
+        )
+        incl_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for obj in incl:
+            oid = str(obj.get("id") or "").strip()
+            otipo = str(obj.get("type") or "").strip().lower()
+            if oid and otipo:
+                incl_map[(otipo, oid)] = obj
+
+        gastos: List[GastoFudo] = []
+        for raw in data:
+            g = _normalizar_gasto_jsonapi(raw, incl_map)
+            if g is None:
+                continue
+            if desde_iso and g.fecha_iso and g.fecha_iso < desde_iso:
+                continue
+            if hasta_iso and g.fecha_iso and g.fecha_iso > hasta_iso:
+                continue
+            gastos.append(g)
+        return gastos
 
     def listar_inventario_completo(self, *, solo_con_stock: bool = False) -> Tuple[List[ItemFudoStock], List[str]]:
         """Trae ingredientes y productos de Fudo; devuelve (items, advertencias)."""

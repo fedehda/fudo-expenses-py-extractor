@@ -3,6 +3,7 @@ import calendar
 from datetime import date, datetime, timedelta
 import os
 from pathlib import Path
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
@@ -11,6 +12,7 @@ from .catalogo import CatalogoFudo
 from .editor_articulos import EditorArticulosTicket
 from .excel import GestorExcel
 from .fechas import analizar_correlatividad
+from .fudo_api import ClienteFudoAPI, conciliar_comprobantes_con_fudo
 from .memoria import Memoria
 from .precios import (
     extraer_articulos_de_comentario,
@@ -394,12 +396,14 @@ class TabHistorialCalendario(ttk.Frame):
         memoria: Memoria,
         catalogo: CatalogoFudo,
         base_dir: Path,
+        fudo_api: Optional[ClienteFudoAPI] = None,
         on_historial_cambiado: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent)
         self.memoria = memoria
         self.catalogo = catalogo
         self.base_dir = Path(base_dir)
+        self.fudo_api = fudo_api
         self.on_historial_cambiado = on_historial_cambiado
 
         hoy = date.today()
@@ -434,6 +438,13 @@ class TabHistorialCalendario(ttk.Frame):
 
         ttk.Button(top, text="🔄 Refrescar", command=self.refrescar).pack(side="left", padx=6)
         ttk.Button(top, text="📥 Exportar Excel Fudo", style="Primary.TButton", command=self._exportar_excel_mes).pack(side="right", padx=4)
+        self.btn_verificar_fudo = ttk.Button(
+            top,
+            text="🔍 Verificar en Fudo",
+            style="Action.TButton",
+            command=self._verificar_faltantes_fudo,
+        )
+        self.btn_verificar_fudo.pack(side="right", padx=4)
 
         # 2. Resumen de cobertura del mes
         self.lbl_resumen_mes = tk.Label(self, text="", bg="#F8F9F9", fg="#1B4F72", font=("Segoe UI", 9, "bold"), anchor="w")
@@ -838,15 +849,8 @@ class TabHistorialCalendario(ttk.Frame):
         if self.on_historial_cambiado:
             self.on_historial_cambiado()
 
-    def _exportar_excel_mes(self):
-        desde = date(self._anio, self._mes, 1).isoformat()
-        hasta = date(self._anio, self._mes, calendar.monthrange(self._anio, self._mes)[1]).isoformat()
-        prov_real = self._proveedor_filtrado_real()
-        comps = self.memoria.listar_comprobantes(desde_iso=desde, hasta_iso=hasta, proveedor_nombre=prov_real, limite=5000)
-        if not comps:
-            messagebox.showinfo("Sin datos", "No hay comprobantes en este mes/filtro para exportar.", parent=self)
-            return
-
+    @staticmethod
+    def _comprobantes_a_filas_excel(comps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         filas_gastos = []
         for c in reversed(comps):
             f_fudo = formatear_fecha_fudo(c.get("fecha_iso") or c.get("fecha") or "")
@@ -863,7 +867,18 @@ class TabHistorialCalendario(ttk.Frame):
                 "fecha_pago": f_fudo,
                 "fecha_vencimiento": None,
             })
+        return filas_gastos
 
+    def _exportar_excel_mes(self):
+        desde = date(self._anio, self._mes, 1).isoformat()
+        hasta = date(self._anio, self._mes, calendar.monthrange(self._anio, self._mes)[1]).isoformat()
+        prov_real = self._proveedor_filtrado_real()
+        comps = self.memoria.listar_comprobantes(desde_iso=desde, hasta_iso=hasta, proveedor_nombre=prov_real, limite=5000)
+        if not comps:
+            messagebox.showinfo("Sin datos", "No hay comprobantes en este mes/filtro para exportar.", parent=self)
+            return
+
+        filas_gastos = self._comprobantes_a_filas_excel(comps)
         dir_out = self.base_dir / "output_fudo"
         dir_out.mkdir(parents=True, exist_ok=True)
         destino = dir_out / f"Gastos_Historial_{self._anio}{self._mes:02d}_{datetime.now().strftime('%H%M%S')}.xlsx"
@@ -875,3 +890,130 @@ class TabHistorialCalendario(ttk.Frame):
 
         if messagebox.askyesno("Excel exportado", f"Archivo generado:\n{destino.name}\n\n¿Deseás abrirlo ahora?", parent=self):
             os.startfile(destino)
+
+    def _verificar_faltantes_fudo(self):
+        if self.fudo_api is None or not self.fudo_api.esta_configurado:
+            messagebox.showwarning(
+                "Fudo API no configurada",
+                "Configurá tus credenciales en '🔌 Conexión Fudo API' (o activá Modo Mock) para verificar qué comprobantes faltan subir.",
+                parent=self,
+            )
+            return
+
+        desde = date(self._anio, self._mes, 1).isoformat()
+        hasta = date(self._anio, self._mes, calendar.monthrange(self._anio, self._mes)[1]).isoformat()
+        prov_real = self._proveedor_filtrado_real()
+        locales = self.memoria.listar_comprobantes(
+            desde_iso=desde, hasta_iso=hasta, proveedor_nombre=prov_real, limite=5000
+        )
+        if not locales:
+            messagebox.showinfo("Sin datos", "No hay comprobantes locales en este mes/filtro para comparar.", parent=self)
+            return
+
+        self.btn_verificar_fudo.configure(state="disabled")
+
+        def _worker():
+            try:
+                gastos_fudo = self.fudo_api.listar_gastos(desde_iso=desde, hasta_iso=hasta)
+                res = conciliar_comprobantes_con_fudo(locales, gastos_fudo)
+                self.after(0, self._mostrar_dialogo_faltantes_fudo, res, desde, hasta)
+            except Exception as exc:
+                self.after(
+                    0,
+                    messagebox.showerror,
+                    "Error al consultar Fudo",
+                    f"No se pudieron consultar los gastos en Fudo API:\n\n{exc}",
+                )
+            finally:
+                self.after(0, lambda: self.btn_verificar_fudo.configure(state="normal"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _mostrar_dialogo_faltantes_fudo(self, res: Dict[str, Any], desde: str, hasta: str):
+        faltantes = res["faltantes"]
+        coincidentes = res["coincidentes"]
+        solo_fudo = res["solo_en_fudo"]
+
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Conciliación con Fudo ({desde} al {hasta})")
+        dlg.geometry("920x520")
+        dlg.transient(self.winfo_toplevel())
+        dlg.grab_set()
+
+        header = ttk.Frame(dlg, padding=10)
+        header.pack(fill="x")
+        ttk.Label(
+            header,
+            text=(
+                f"Coincidentes en Fudo: {len(coincidentes)}   |   "
+                f"Faltantes por subir: {len(faltantes)}   |   "
+                f"Solo en Fudo: {len(solo_fudo)}"
+            ),
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="left")
+
+        frame_tbl = ttk.LabelFrame(dlg, text=" Comprobantes locales NO encontrados en Fudo ", padding=8)
+        frame_tbl.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        cols = ("fecha", "proveedor", "numero", "monto", "archivo")
+        tree = ttk.Treeview(frame_tbl, columns=cols, show="headings", height=14)
+        for col, txt, w, anc in (
+            ("fecha", "Fecha", 100, "center"),
+            ("proveedor", "Proveedor", 230, "w"),
+            ("numero", "Comprobante", 140, "center"),
+            ("monto", "Monto", 120, "e"),
+            ("archivo", "Archivo", 250, "w"),
+        ):
+            tree.heading(col, text=txt)
+            tree.column(col, width=w, anchor=anc)
+
+        scroll = ttk.Scrollbar(frame_tbl, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        for c in faltantes:
+            tree.insert(
+                "",
+                "end",
+                values=(
+                    c.get("fecha_iso") or c.get("fecha") or "",
+                    c.get("proveedor_display") or "Sin identificar",
+                    c.get("numero_norm") or "",
+                    f"${float(c.get('monto') or 0.0):,.2f}",
+                    c.get("archivo") or "",
+                ),
+            )
+
+        btns = ttk.Frame(dlg, padding=(10, 0, 10, 10))
+        btns.pack(fill="x")
+
+        def _exportar_faltantes():
+            if not faltantes:
+                return
+            filas_gastos = self._comprobantes_a_filas_excel(faltantes)
+            dir_out = self.base_dir / "output_fudo"
+            dir_out.mkdir(parents=True, exist_ok=True)
+            destino = dir_out / f"Gastos_Faltantes_{self._anio}{self._mes:02d}_{datetime.now().strftime('%H%M%S')}.xlsx"
+            gestor = GestorExcel(template_path=self.base_dir / "Plantilla-Gastos.xlsx", catalogo=self.catalogo)
+            wb = gestor.crear_workbook(destino)
+            gestor.escribir_lote(wb, filas_gastos, [])
+            wb.save(destino)
+            wb.close()
+            if messagebox.askyesno(
+                "Excel generado",
+                f"Se exportaron {len(faltantes)} comprobante(s) faltante(s) a:\n{destino.name}\n\n¿Deseás abrirlo ahora?",
+                parent=dlg,
+            ):
+                os.startfile(destino)
+
+        btn_exp = ttk.Button(
+            btns,
+            text=f"📥 Exportar {len(faltantes)} faltante(s) a Excel Fudo",
+            style="Primary.TButton",
+            command=_exportar_faltantes,
+            state="normal" if faltantes else "disabled",
+        )
+        btn_exp.pack(side="left")
+        ttk.Button(btns, text="Cerrar", command=dlg.destroy).pack(side="right")
+

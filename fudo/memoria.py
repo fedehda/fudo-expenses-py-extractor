@@ -269,6 +269,20 @@ class Memoria:
                     nota TEXT,
                     actualizado TIMESTAMP
                 )""")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS lotes_ejecucion (
+                    lote_id TEXT PRIMARY KEY,
+                    origen TEXT DEFAULT 'gui',
+                    estado TEXT NOT NULL,
+                    dir_in TEXT,
+                    dir_out TEXT,
+                    archivos_total INTEGER DEFAULT 0,
+                    archivos_procesados INTEGER DEFAULT 0,
+                    ruta_excel TEXT,
+                    iniciado TIMESTAMP,
+                    actualizado TIMESTAMP
+                )""")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_lotes_estado ON lotes_ejecucion(estado, actualizado)")
 
             # Backfill idempotente de fecha_iso para registros históricos existentes
             rows_c = c.execute(
@@ -1991,3 +2005,102 @@ class Memoria:
         with self._conn() as c:
             cur = c.execute("DELETE FROM plan_proveedores_meta WHERE proveedor_norm = ?", (norm,))
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------ seguimiento y recuperación de lotes
+    def iniciar_lote(
+        self,
+        lote_id: str,
+        *,
+        origen: str = "gui",
+        dir_in: str = "",
+        dir_out: str = "",
+        archivos_total: int = 0,
+    ) -> None:
+        ahora = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as c:
+            c.execute("""
+                INSERT INTO lotes_ejecucion (
+                    lote_id, origen, estado, dir_in, dir_out,
+                    archivos_total, archivos_procesados, ruta_excel, iniciado, actualizado
+                ) VALUES (?, ?, 'EN_CURSO', ?, ?, ?, 0, NULL, ?, ?)
+                ON CONFLICT(lote_id) DO UPDATE SET
+                    origen = excluded.origen,
+                    estado = 'EN_CURSO',
+                    dir_in = excluded.dir_in,
+                    dir_out = excluded.dir_out,
+                    archivos_total = excluded.archivos_total,
+                    actualizado = excluded.actualizado
+            """, (lote_id, origen, dir_in, dir_out, int(archivos_total), ahora, ahora))
+
+    def actualizar_progreso_lote(
+        self,
+        lote_id: str,
+        *,
+        archivos_procesados: Optional[int] = None,
+        estado: Optional[str] = None,
+        ruta_excel: Optional[str] = None,
+    ) -> None:
+        ahora = datetime.now().isoformat(timespec="seconds")
+        campos = ["actualizado = ?"]
+        params: List[Any] = [ahora]
+        if archivos_procesados is not None:
+            campos.append("archivos_procesados = ?")
+            params.append(int(archivos_procesados))
+        if estado is not None:
+            campos.append("estado = ?")
+            params.append(estado)
+        if ruta_excel is not None:
+            campos.append("ruta_excel = ?")
+            params.append(str(ruta_excel))
+        params.append(lote_id)
+        with self._conn() as c:
+            c.execute(f"UPDATE lotes_ejecucion SET {', '.join(campos)} WHERE lote_id = ?", params)
+
+    def finalizar_lote(
+        self,
+        lote_id: str,
+        *,
+        ruta_excel: Optional[str] = None,
+        estado: str = "COMPLETADO",
+    ) -> None:
+        self.actualizar_progreso_lote(lote_id, estado=estado, ruta_excel=ruta_excel)
+
+    def descartar_lote_incompleto(self, lote_id: str) -> None:
+        self.actualizar_progreso_lote(lote_id, estado="DESCARTADO")
+
+    def obtener_ultimo_lote_incompleto(self) -> Optional[Dict[str, Any]]:
+        """Devuelve el lote más reciente en estado EN_CURSO con su cantidad de comprobantes guardados."""
+        with self._conn() as c:
+            row = c.execute("""
+                SELECT l.*,
+                       (SELECT COUNT(*) FROM comprobantes cmp WHERE cmp.lote = l.lote_id) AS comprobantes_guardados
+                FROM lotes_ejecucion l
+                WHERE l.estado = 'EN_CURSO'
+                ORDER BY l.iniciado DESC, l.actualizado DESC
+                LIMIT 1
+            """).fetchone()
+            return dict(row) if row else None
+
+    def listar_comprobantes_lote(self, lote_id: str) -> List[Dict[str, Any]]:
+        """Devuelve los comprobantes guardados pertenecientes a un lote específico."""
+        query = """
+            SELECT c.*,
+                   COALESCE(
+                       NULLIF(c.proveedor_nombre, ''),
+                       NULLIF(p.proveedor_fudo, ''),
+                       NULLIF(p.razon_social, ''),
+                       'Sin identificar'
+                   ) AS proveedor_display,
+                   COALESCE(p.frecuencia_esperada, 'ninguna') AS frecuencia_esperada
+            FROM comprobantes c
+            LEFT JOIN proveedores_memoria p ON p.id = c.proveedor_id
+            WHERE c.lote = ?
+            ORDER BY COALESCE(c.fecha_iso, c.fecha) ASC, c.creado ASC
+        """
+        with self._conn() as c:
+            rows = [dict(r) for r in c.execute(query, (lote_id,)).fetchall()]
+        for r in rows:
+            if not r.get("fecha_iso") and r.get("fecha"):
+                r["fecha_iso"] = formatear_fecha_iso(r["fecha"])
+        return rows
+
