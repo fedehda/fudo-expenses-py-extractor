@@ -933,6 +933,8 @@ class TabHistorialCalendario(ttk.Frame):
         faltantes = res["faltantes"]
         coincidentes = res["coincidentes"]
         solo_fudo = res["solo_en_fudo"]
+        total_fudo = len(coincidentes) + len(solo_fudo)
+        es_mock = bool(self.fudo_api and self.fudo_api.mock_mode)
 
         dlg = tk.Toplevel(self)
         dlg.title(f"Conciliación con Fudo ({desde} al {hasta})")
@@ -942,11 +944,13 @@ class TabHistorialCalendario(ttk.Frame):
 
         header = ttk.Frame(dlg, padding=10)
         header.pack(fill="x")
+        modo_txt = "  [MODO MOCK]" if es_mock else ""
         ttk.Label(
             header,
             text=(
-                f"Coincidentes en Fudo: {len(coincidentes)}   |   "
-                f"Faltantes por subir: {len(faltantes)}   |   "
+                f"Gastos leídos de Fudo: {total_fudo}{modo_txt}   |   "
+                f"Coincidentes: {len(coincidentes)}   |   "
+                f"Faltantes: {len(faltantes)}   |   "
                 f"Solo en Fudo: {len(solo_fudo)}"
             ),
             font=("Segoe UI", 10, "bold"),

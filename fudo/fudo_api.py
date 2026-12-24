@@ -775,7 +775,7 @@ class ClienteFudoAPI:
         *,
         desde_iso: Optional[str] = None,
         hasta_iso: Optional[str] = None,
-        max_paginas: int = 10,
+        max_paginas: int = 40,
     ) -> List[GastoFudo]:
         """Lista gastos / comprobantes cargados en Fudo filtrando opcionalmente por rango YYYY-MM-DD."""
         if self.mock_mode:
@@ -786,11 +786,41 @@ class ClienteFudoAPI:
                 res_mock = [g for g in res_mock if not g.fecha_iso or g.fecha_iso <= hasta_iso]
             return res_mock
 
-        data, incl = self._get_paginado(
-            "expenses?include=provider,expenseCategory",
-            page_size=250,
-            max_paginas=max_paginas,
-        )
+        candidatos: List[str] = []
+        base = "expenses?include=provider,expenseCategory"
+        if desde_iso and hasta_iso:
+            candidatos.append(
+                f"{base}&filter[date]=and(gte.{desde_iso},lte.{hasta_iso})&sort=-date"
+            )
+            candidatos.append(
+                f"{base}&filter[date]=and(gte.{desde_iso},lte.{hasta_iso})"
+            )
+        candidatos.append(f"{base}&sort=-date")
+        candidatos.append(base)
+
+        data: List[Dict[str, Any]] = []
+        incl: List[Dict[str, Any]] = []
+        ultimo_err: Optional[Exception] = None
+        for ruta in candidatos:
+            try:
+                data, incl = self._get_paginado(
+                    ruta,
+                    page_size=250,
+                    max_paginas=max_paginas,
+                )
+                ultimo_err = None
+                break
+            except Exception as exc:
+                ultimo_err = exc
+                msg = str(exc)
+                # Solo reintentar variante de query ante HTTP 400/422 (parámetro no soportado)
+                if "HTTP 400" in msg or "HTTP 422" in msg:
+                    continue
+                raise
+
+        if ultimo_err is not None:
+            raise ultimo_err
+
         incl_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for obj in incl:
             oid = str(obj.get("id") or "").strip()
