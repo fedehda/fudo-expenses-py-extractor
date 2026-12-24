@@ -775,26 +775,32 @@ class ClienteFudoAPI:
         *,
         desde_iso: Optional[str] = None,
         hasta_iso: Optional[str] = None,
-        max_paginas: int = 40,
+        dias_atras_max: int = 30,
+        max_paginas: int = 20,
     ) -> List[GastoFudo]:
-        """Lista gastos / comprobantes cargados en Fudo filtrando opcionalmente por rango YYYY-MM-DD."""
+        """Lista gastos / comprobantes cargados en Fudo (por defecto, últimos 30 días como máximo)."""
+        from datetime import timedelta
+
+        limite_30d = (date.today() - timedelta(days=max(1, int(dias_atras_max)))).isoformat()
+        if not desde_iso or desde_iso < limite_30d:
+            desde_iso = limite_30d
+        if not hasta_iso:
+            hasta_iso = date.today().isoformat()
+
         if self.mock_mode:
             res_mock = list(self._mock_gastos)
-            if desde_iso:
-                res_mock = [g for g in res_mock if not g.fecha_iso or g.fecha_iso >= desde_iso]
-            if hasta_iso:
-                res_mock = [g for g in res_mock if not g.fecha_iso or g.fecha_iso <= hasta_iso]
+            res_mock = [g for g in res_mock if not g.fecha_iso or g.fecha_iso >= desde_iso]
+            res_mock = [g for g in res_mock if not g.fecha_iso or g.fecha_iso <= hasta_iso]
             return res_mock
 
         candidatos: List[str] = []
         base = "expenses?include=provider,expenseCategory"
-        if desde_iso and hasta_iso:
-            candidatos.append(
-                f"{base}&filter[date]=and(gte.{desde_iso},lte.{hasta_iso})&sort=-date"
-            )
-            candidatos.append(
-                f"{base}&filter[date]=and(gte.{desde_iso},lte.{hasta_iso})"
-            )
+        candidatos.append(
+            f"{base}&filter[date]=and(gte.{desde_iso},lte.{hasta_iso})&sort=-date"
+        )
+        candidatos.append(
+            f"{base}&filter[date]=and(gte.{desde_iso},lte.{hasta_iso})"
+        )
         candidatos.append(f"{base}&sort=-date")
         candidatos.append(base)
 
