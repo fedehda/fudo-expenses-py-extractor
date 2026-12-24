@@ -629,9 +629,10 @@ class ClienteFudoAPI:
         todos_data: List[Dict[str, Any]] = []
         todos_incl: List[Dict[str, Any]] = []
         sep = "&" if "?" in path else "?"
-        url_actual: Optional[str] = f"{self.api_url}/{path.lstrip('/')}{sep}page[size]={page_size}"
+        base_url = f"{self.api_url}/{path.lstrip('/')}{sep}page[size]={page_size}"
+        url_actual: Optional[str] = base_url
 
-        for _ in range(max_paginas):
+        for page_idx in range(1, max_paginas + 1):
             if not url_actual:
                 break
             status, payload, raw = _request_json("GET", url_actual, headers=headers, timeout=self.timeout)
@@ -643,10 +644,14 @@ class ClienteFudoAPI:
                 raise RuntimeError(f"Fudo API GET {path} devolvió HTTP {status}: {raw[:200]}")
 
             data = payload.get("data") or []
+            page_count = 0
             if isinstance(data, dict):
                 todos_data.append(data)
+                page_count = 1
             elif isinstance(data, list):
-                todos_data.extend(d for d in data if isinstance(d, dict))
+                page_items = [d for d in data if isinstance(d, dict)]
+                todos_data.extend(page_items)
+                page_count = len(page_items)
 
             incl = payload.get("included") or []
             if isinstance(incl, list):
@@ -658,6 +663,8 @@ class ClienteFudoAPI:
                 if url_actual.startswith("/"):
                     parsed = urllib.parse.urlparse(self.api_url)
                     url_actual = f"{parsed.scheme}://{parsed.netloc}{url_actual}"
+            elif page_count >= page_size and page_idx < max_paginas:
+                url_actual = f"{base_url}&page[number]={page_idx + 1}"
             else:
                 break
 
