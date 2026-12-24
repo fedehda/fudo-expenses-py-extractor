@@ -2,6 +2,12 @@
 
 All notable changes to **FudoExtractor** are documented in this file.
 
+## [2.5.6] - 2026-12-23
+### Added
+- **Scale-difference detection in Fudo reconciliation**: `conciliar_comprobantes_con_fudo` now performs a second pass to detect `×10`/`×100`/`×1000` (and `÷10`/`÷100`/`÷1000`) mismatches with the same date and provider/receipt number, placing them in `posibles_escala` instead of `faltantes`.
+- **Interactive local amount correction**: Added a **Posible escala** tab in `fudo/tab_historial.py` (auto-selected when no real missing tickets remain) with buttons to fix the selected receipt or all flagged receipts in `memoria.db` (reusing `Memoria.escalar_comprobante`, scaling both the receipt total and its line items).
+- Added unit test `test_conciliar_detecta_posibles_diferencias_de_escala` in `pruebas/unit/test_recuperacion_y_conciliacion.py`.
+
 ## [2.5.5] - 2026-12-23
 ### Fixed
 - **Fudo `/expenses` sparse fieldsets & amount parsing**: Updated `ClienteFudoAPI.listar_gastos` to request `fields[expense]`/`fields[expenses]`/`fields[provider]`/`fields[expenseCategory]`, retry automatically when Fudo returns HTTP 400/422 or ID-only records without date/amount, fall back to `/providers` for missing provider names, handle negative/localized string amounts (`_a_monto_gasto`), and support additional field aliases.

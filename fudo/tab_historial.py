@@ -941,32 +941,35 @@ class TabHistorialCalendario(ttk.Frame):
         import json
 
         faltantes = res["faltantes"]
-        coincidentes = res["coincidentes"]
+        posibles_escala = list(res.get("posibles_escala") or [])
+        coincidentes = list(res["coincidentes"])
         solo_fudo = res["solo_en_fudo"]
-        total_fudo = len(coincidentes) + len(solo_fudo)
+        total_fudo = len(coincidentes) + len(posibles_escala) + len(solo_fudo)
         lista_fudo = list(gastos_fudo) if gastos_fudo is not None else list(solo_fudo)
         info_diag = diag or {}
         es_mock = bool(self.fudo_api and self.fudo_api.mock_mode)
 
         dlg = tk.Toplevel(self)
         dlg.title(f"Conciliación con Fudo ({desde} al {hasta})")
-        dlg.geometry("980x580")
+        dlg.geometry("1020x600")
         dlg.transient(self.winfo_toplevel())
         dlg.grab_set()
 
         header = ttk.Frame(dlg, padding=(10, 10, 10, 4))
         header.pack(fill="x")
         modo_txt = "  [MODO MOCK]" if es_mock else ""
-        ttk.Label(
+        lbl_header = ttk.Label(
             header,
             text=(
                 f"Gastos leídos de Fudo: {total_fudo}{modo_txt}   |   "
                 f"Coincidentes: {len(coincidentes)}   |   "
+                f"Posible escala: {len(posibles_escala)}   |   "
                 f"Faltantes: {len(faltantes)}   |   "
                 f"Solo en Fudo: {len(solo_fudo)}"
             ),
             font=("Segoe UI", 10, "bold"),
-        ).pack(side="left")
+        )
+        lbl_header.pack(side="left")
 
         con_fecha = info_diag.get("con_fecha", sum(1 for g in lista_fudo if getattr(g, "fecha_iso", "")))
         con_monto = info_diag.get("con_monto", sum(1 for g in lista_fudo if float(getattr(g, "monto", 0.0) or 0.0) > 0))
@@ -1023,7 +1026,180 @@ class TabHistorialCalendario(ttk.Frame):
                 ),
             )
 
-        # --- Tab 2: Leídos de Fudo ---
+        # --- Tab 2: Posible diferencia de escala (×10 / ×100 / ×1000) ---
+        tab_escala = ttk.Frame(nb, padding=6)
+        nb.add(tab_escala, text=f"Posible escala ({len(posibles_escala)})")
+        top_esc = ttk.Frame(tab_escala)
+        top_esc.pack(fill="x", pady=(0, 6))
+        ttk.Label(
+            top_esc,
+            text="Comprobantes con mismo proveedor/número y fecha cuyo monto difiere por ×10 / ×100 / ×1000:",
+            foreground="#7D6608",
+        ).pack(side="left")
+
+        frame_esc_tbl = ttk.Frame(tab_escala)
+        frame_esc_tbl.pack(fill="both", expand=True)
+        cols_e = ("fecha", "proveedor", "monto_local", "monto_fudo", "factor", "fudo_id", "archivo")
+        tree_e = ttk.Treeview(frame_esc_tbl, columns=cols_e, show="headings", height=12)
+        for col, txt, w, anc in (
+            ("fecha", "Fecha", 95, "center"),
+            ("proveedor", "Proveedor", 200, "w"),
+            ("monto_local", "Monto local", 110, "e"),
+            ("monto_fudo", "Monto Fudo", 115, "e"),
+            ("factor", "Factor", 90, "center"),
+            ("fudo_id", "ID Fudo", 75, "center"),
+            ("archivo", "Archivo", 220, "w"),
+        ):
+            tree_e.heading(col, text=txt)
+            tree_e.column(col, width=w, anchor=anc)
+        scroll_e = ttk.Scrollbar(frame_esc_tbl, orient="vertical", command=tree_e.yview)
+        tree_e.configure(yscrollcommand=scroll_e.set)
+        tree_e.pack(side="left", fill="both", expand=True)
+        scroll_e.pack(side="right", fill="y")
+
+        mapa_escala: Dict[str, Dict[str, Any]] = {}
+        for idx_e, item in enumerate(posibles_escala):
+            loc = item["local"]
+            fg = item["fudo"]
+            fac = float(item["factor"])
+            fac_txt = f"×{int(fac)}" if fac >= 1 else f"÷{int(round(1.0 / fac))}"
+            iid = f"esc_{idx_e}"
+            mapa_escala[iid] = item
+            tree_e.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(
+                    loc.get("fecha_iso") or loc.get("fecha") or "",
+                    loc.get("proveedor_display") or "Sin identificar",
+                    f"${float(loc.get('monto') or 0.0):,.2f}",
+                    f"${float(getattr(fg, 'monto', 0.0) or 0.0):,.2f}",
+                    fac_txt,
+                    getattr(fg, "fudo_id", "") or "",
+                    loc.get("archivo") or "",
+                ),
+            )
+
+        esc_btns = ttk.Frame(tab_escala)
+        esc_btns.pack(fill="x", pady=(6, 0))
+
+        def _actualizar_contadores_escala():
+            lbl_header.config(
+                text=(
+                    f"Gastos leídos de Fudo: {total_fudo}{modo_txt}   |   "
+                    f"Coincidentes: {len(coincidentes)}   |   "
+                    f"Posible escala: {len(mapa_escala)}   |   "
+                    f"Faltantes: {len(faltantes)}   |   "
+                    f"Solo en Fudo: {len(solo_fudo)}"
+                )
+            )
+            nb.tab(tab_escala, text=f"Posible escala ({len(mapa_escala)})")
+            nb.tab(tab_ok, text=f"Coincidentes ({len(coincidentes)})")
+            hay_pend = bool(mapa_escala)
+            btn_corr_sel.configure(state="normal" if hay_pend else "disabled")
+            btn_corr_todos.configure(
+                text=f"🛠 Corregir todos ({len(mapa_escala)})",
+                state="normal" if hay_pend else "disabled",
+            )
+
+        def _aplicar_correccion_items(iids: List[str]):
+            corregidos = 0
+            for iid in iids:
+                item = mapa_escala.get(iid)
+                if not item:
+                    continue
+                loc = item["local"]
+                fg = item["fudo"]
+                h = str(loc.get("hash") or "").strip()
+                loc_m = float(loc.get("monto") or 0.0)
+                fg_m = float(getattr(fg, "monto", 0.0) or 0.0)
+                if not h or loc_m <= 0 or fg_m <= 0:
+                    continue
+                fac = float(item["factor"])
+                fac_real = fac if abs(loc_m * fac - fg_m) <= 0.01 else (fg_m / loc_m)
+                if self.memoria.escalar_comprobante(h, fac_real, escalar_articulos=True):
+                    corregidos += 1
+                    mapa_escala.pop(iid, None)
+                    if tree_e.exists(iid):
+                        tree_e.delete(iid)
+                    coincidentes.append({
+                        "local": {**loc, "monto": round(fg_m, 2)},
+                        "fudo": fg,
+                        "motivo": f"escala corregida ({item.get('motivo', '')})",
+                    })
+                    tree_ok.insert(
+                        "",
+                        "end",
+                        values=(
+                            loc.get("fecha_iso") or loc.get("fecha") or "",
+                            loc.get("proveedor_display") or "Sin identificar",
+                            f"${fg_m:,.2f}",
+                            f"escala corregida ({item.get('motivo', '')})",
+                            getattr(fg, "fudo_id", "") or "",
+                        ),
+                    )
+            if corregidos:
+                _actualizar_contadores_escala()
+                self.refrescar()
+                if self.on_historial_cambiado:
+                    self.on_historial_cambiado()
+                messagebox.showinfo(
+                    "Montos corregidos",
+                    f"Se actualizaron {corregidos} comprobante(s) en memoria.db (incluyendo sus artículos).",
+                    parent=dlg,
+                )
+
+        def _corregir_seleccionado():
+            sel = list(tree_e.selection())
+            if not sel:
+                messagebox.showinfo("Seleccioná una fila", "Elegí un comprobante de la tabla para corregir.", parent=dlg)
+                return
+            item = mapa_escala.get(sel[0])
+            if not item:
+                return
+            loc = item["local"]
+            fg = item["fudo"]
+            ok = messagebox.askyesno(
+                "Corregir monto local",
+                f"¿Actualizar el monto local de '{loc.get('proveedor_display')}' ({loc.get('fecha_iso') or loc.get('fecha')})?\n\n"
+                f"  • Monto actual: ${float(loc.get('monto') or 0.0):,.2f}\n"
+                f"  • Monto Fudo:   ${float(getattr(fg, 'monto', 0.0) or 0.0):,.2f}\n\n"
+                "También se escalarán los precios e importes de sus artículos.",
+                parent=dlg,
+            )
+            if ok:
+                _aplicar_correccion_items(sel)
+
+        def _corregir_todos():
+            if not mapa_escala:
+                return
+            ok = messagebox.askyesno(
+                "Corregir todos los montos",
+                f"¿Actualizar los {len(mapa_escala)} comprobante(s) locales con el monto real de Fudo?\n\n"
+                "También se escalarán los precios e importes de sus artículos en memoria.db.",
+                parent=dlg,
+            )
+            if ok:
+                _aplicar_correccion_items(list(mapa_escala.keys()))
+
+        btn_corr_sel = ttk.Button(
+            esc_btns,
+            text="🛠 Corregir seleccionado (usar monto Fudo)",
+            style="Action.TButton",
+            command=_corregir_seleccionado,
+            state="normal" if posibles_escala else "disabled",
+        )
+        btn_corr_sel.pack(side="left")
+        btn_corr_todos = ttk.Button(
+            esc_btns,
+            text=f"🛠 Corregir todos ({len(posibles_escala)})",
+            style="Primary.TButton",
+            command=_corregir_todos,
+            state="normal" if posibles_escala else "disabled",
+        )
+        btn_corr_todos.pack(side="left", padx=8)
+
+        # --- Tab 3: Leídos de Fudo ---
         tab_fudo = ttk.Frame(nb, padding=6)
         nb.add(tab_fudo, text=f"Leídos de Fudo ({len(lista_fudo)})")
         cols_f = ("fecha", "proveedor", "numero", "monto", "id", "desc")
@@ -1088,6 +1264,9 @@ class TabHistorialCalendario(ttk.Frame):
                     getattr(fg, "fudo_id", "") or "",
                 ),
             )
+
+        if not faltantes and posibles_escala:
+            nb.select(tab_escala)
 
         btns = ttk.Frame(dlg, padding=(10, 0, 10, 10))
         btns.pack(fill="x")

@@ -207,3 +207,62 @@ def test_listar_gastos_reintenta_si_solo_ids_y_completa_proveedor():
     assert cli.ultimo_diag_gastos["con_proveedor"] == 1
     assert len(cli.ultimo_diag_gastos["intentos"]) == 2
 
+
+def test_conciliar_detecta_posibles_diferencias_de_escala():
+    locales = [
+        {
+            "hash": "g1",
+            "fecha_iso": "2026-12-06",
+            "monto": 1968.0,
+            "numero_norm": "",
+            "proveedor_display": "Giron (LECHE)",
+            "archivo": "20261206_giron_leche.jpeg",
+        },
+        {
+            "hash": "g2",
+            "fecha_iso": "2026-12-02",
+            "monto": 3843.9,
+            "numero_norm": "",
+            "proveedor_display": "Argentina Carnes",
+            "archivo": "20261202_argentina_carnes.jpeg",
+        },
+        {
+            "hash": "g3",
+            "fecha_iso": "2026-12-10",
+            "monto": 10000.0,
+            "numero_norm": "",
+            "proveedor_display": "Otro Prov",
+            "archivo": "otro.jpeg",
+        },
+        {
+            "hash": "g4",
+            "fecha_iso": "2026-12-11",
+            "monto": 50000.0,
+            "numero_norm": "",
+            "proveedor_display": "Prov Grande",
+            "archivo": "grande.jpeg",
+        },
+    ]
+    fudo_gastos = [
+        GastoFudo("e1", "2026-12-06", 196800.0, "p1", "Giron (LECHE)", ""),
+        GastoFudo("e2", "2026-12-02", 38439.0, "p2", "Argentina Carnes", ""),
+        GastoFudo("e3", "2026-12-10", 999999.0, "p3", "Distinto", ""),
+        GastoFudo("e4", "2026-12-11", 500.0, "p4", "Prov Grande", ""),
+    ]
+
+    res = conciliar_comprobantes_con_fudo(locales, fudo_gastos)
+    assert len(res["coincidentes"]) == 0
+    assert len(res["posibles_escala"]) == 3
+    por_hash = {x["local"]["hash"]: x for x in res["posibles_escala"]}
+    assert por_hash["g1"]["factor"] == 100.0
+    assert por_hash["g1"]["motivo"] == "posible escala ×100"
+    assert por_hash["g2"]["factor"] == 10.0
+    assert por_hash["g2"]["motivo"] == "posible escala ×10"
+    assert por_hash["g4"]["factor"] == 0.01
+    assert por_hash["g4"]["motivo"] == "posible escala ÷100"
+    assert len(res["faltantes"]) == 1
+    assert res["faltantes"][0]["hash"] == "g3"
+    assert len(res["solo_en_fudo"]) == 1
+    assert res["solo_en_fudo"][0].fudo_id == "e3"
+
+

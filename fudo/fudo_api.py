@@ -426,6 +426,7 @@ def conciliar_comprobantes_con_fudo(
 
     Devuelve dict con listas:
       - 'coincidentes': [{'local': ..., 'fudo': GastoFudo, 'motivo': str}, ...]
+      - 'posibles_escala': [{'local': ..., 'fudo': GastoFudo, 'factor': float, 'motivo': str}, ...]
       - 'faltantes': [local_dict, ...] (no encontrados en Fudo)
       - 'solo_en_fudo': [GastoFudo, ...] (presentes en Fudo sin par local)
     """
@@ -438,10 +439,12 @@ def conciliar_comprobantes_con_fudo(
         except ValueError:
             return None
 
+    factores_escala = (10.0, 100.0, 1000.0, 0.1, 0.01, 0.001)
     usados_fudo = set()
     coincidentes: List[Dict[str, Any]] = []
-    faltantes: List[Dict[str, Any]] = []
+    sin_match: List[Dict[str, Any]] = []
 
+    # Pasada 1: coincidencias exactas
     for loc in locales:
         loc_monto = round(float(loc.get("monto") or 0.0), 2)
         loc_fecha = _parse_iso(loc.get("fecha_iso") or loc.get("fecha") or "")
@@ -494,11 +497,69 @@ def conciliar_comprobantes_con_fudo(
                 "motivo": mejor_motivo,
             })
         else:
+            sin_match.append(loc)
+
+    # Pasada 2: posibles diferencias de escala (×10 / ×100 / ×1000 o ÷10 / ÷100 / ÷1000)
+    posibles_escala: List[Dict[str, Any]] = []
+    faltantes: List[Dict[str, Any]] = []
+
+    for loc in sin_match:
+        loc_monto = round(float(loc.get("monto") or 0.0), 2)
+        loc_fecha = _parse_iso(loc.get("fecha_iso") or loc.get("fecha") or "")
+        loc_nro = _normalizar_nro_comp(loc.get("numero_norm") or loc.get("numero_comprobante") or "")
+        loc_prov = _normalizar_prov_cmp(loc.get("proveedor_display") or loc.get("proveedor_nombre") or "")
+
+        mejor_idx: Optional[int] = None
+        mejor_factor = 1.0
+        mejor_clave: Optional[Tuple[int, float]] = None
+
+        if loc_monto > 0:
+            for idx, fg in enumerate(fudo_gastos):
+                if idx in usados_fudo or fg.monto <= 0:
+                    continue
+                fg_fecha = _parse_iso(fg.fecha_iso)
+                diff_dias = abs((loc_fecha - fg_fecha).days) if (loc_fecha and fg_fecha) else None
+                if diff_dias is None or diff_dias > tolerancia_dias:
+                    continue
+
+                fg_nro = _normalizar_nro_comp(fg.numero_comprobante)
+                fg_prov = _normalizar_prov_cmp(fg.proveedor_nombre)
+                nro_match = bool(loc_nro and fg_nro and (loc_nro == fg_nro or loc_nro.endswith(fg_nro) or fg_nro.endswith(loc_nro)))
+                prov_match = bool(loc_prov and fg_prov and (loc_prov in fg_prov or fg_prov in loc_prov))
+                if not (prov_match or nro_match):
+                    continue
+
+                tol_rel = max(tolerancia_monto, fg.monto * 0.01)
+                for fac in factores_escala:
+                    err = abs(loc_monto * fac - fg.monto)
+                    if err <= tol_rel:
+                        prioridad = 2 if (prov_match and nro_match) else (1 if prov_match else 0)
+                        clave = (-prioridad, err / fg.monto)
+                        if mejor_clave is None or clave < mejor_clave:
+                            mejor_clave = clave
+                            mejor_idx = idx
+                            mejor_factor = fac
+
+        if mejor_idx is not None:
+            usados_fudo.add(mejor_idx)
+            motivo = (
+                f"posible escala ×{int(mejor_factor)}"
+                if mejor_factor >= 1
+                else f"posible escala ÷{int(round(1.0 / mejor_factor))}"
+            )
+            posibles_escala.append({
+                "local": loc,
+                "fudo": fudo_gastos[mejor_idx],
+                "factor": mejor_factor,
+                "motivo": motivo,
+            })
+        else:
             faltantes.append(loc)
 
     solo_en_fudo = [fg for idx, fg in enumerate(fudo_gastos) if idx not in usados_fudo]
     return {
         "coincidentes": coincidentes,
+        "posibles_escala": posibles_escala,
         "faltantes": faltantes,
         "solo_en_fudo": solo_en_fudo,
     }
