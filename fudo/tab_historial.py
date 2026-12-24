@@ -916,7 +916,8 @@ class TabHistorialCalendario(ttk.Frame):
             try:
                 gastos_fudo = self.fudo_api.listar_gastos(desde_iso=desde, hasta_iso=hasta)
                 res = conciliar_comprobantes_con_fudo(locales, gastos_fudo)
-                self.after(0, self._mostrar_dialogo_faltantes_fudo, res, desde, hasta)
+                diag = dict(getattr(self.fudo_api, "ultimo_diag_gastos", {}) or {})
+                self.after(0, self._mostrar_dialogo_faltantes_fudo, res, desde, hasta, gastos_fudo, diag)
             except Exception as exc:
                 self.after(
                     0,
@@ -929,20 +930,31 @@ class TabHistorialCalendario(ttk.Frame):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _mostrar_dialogo_faltantes_fudo(self, res: Dict[str, Any], desde: str, hasta: str):
+    def _mostrar_dialogo_faltantes_fudo(
+        self,
+        res: Dict[str, Any],
+        desde: str,
+        hasta: str,
+        gastos_fudo: Optional[List[Any]] = None,
+        diag: Optional[Dict[str, Any]] = None,
+    ):
+        import json
+
         faltantes = res["faltantes"]
         coincidentes = res["coincidentes"]
         solo_fudo = res["solo_en_fudo"]
         total_fudo = len(coincidentes) + len(solo_fudo)
+        lista_fudo = list(gastos_fudo) if gastos_fudo is not None else list(solo_fudo)
+        info_diag = diag or {}
         es_mock = bool(self.fudo_api and self.fudo_api.mock_mode)
 
         dlg = tk.Toplevel(self)
         dlg.title(f"Conciliación con Fudo ({desde} al {hasta})")
-        dlg.geometry("920x520")
+        dlg.geometry("980x580")
         dlg.transient(self.winfo_toplevel())
         dlg.grab_set()
 
-        header = ttk.Frame(dlg, padding=10)
+        header = ttk.Frame(dlg, padding=(10, 10, 10, 4))
         header.pack(fill="x")
         modo_txt = "  [MODO MOCK]" if es_mock else ""
         ttk.Label(
@@ -956,26 +968,48 @@ class TabHistorialCalendario(ttk.Frame):
             font=("Segoe UI", 10, "bold"),
         ).pack(side="left")
 
-        frame_tbl = ttk.LabelFrame(dlg, text=" Comprobantes locales NO encontrados en Fudo ", padding=8)
-        frame_tbl.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        con_fecha = info_diag.get("con_fecha", sum(1 for g in lista_fudo if getattr(g, "fecha_iso", "")))
+        con_monto = info_diag.get("con_monto", sum(1 for g in lista_fudo if float(getattr(g, "monto", 0.0) or 0.0) > 0))
+        con_prov = info_diag.get("con_proveedor", sum(1 for g in lista_fudo if getattr(g, "proveedor_nombre", "")))
+        con_nro = info_diag.get("con_numero", sum(1 for g in lista_fudo if getattr(g, "numero_comprobante", "")))
+        diag_color = "#C0392B" if (total_fudo > 0 and con_fecha == 0 and con_monto == 0) else "#566573"
+        diag_txt = (
+            f"Diagnóstico Fudo — Con fecha: {con_fecha}/{total_fudo}   |   "
+            f"Con monto > 0: {con_monto}/{total_fudo}   |   "
+            f"Con proveedor: {con_prov}/{total_fudo}   |   "
+            f"Con nro: {con_nro}/{total_fudo}"
+        )
+        tk.Label(
+            dlg,
+            text=diag_txt,
+            fg=diag_color,
+            bg="#F8F9F9",
+            font=("Segoe UI", 8),
+            anchor="w",
+            padx=12,
+        ).pack(fill="x", pady=(0, 4))
 
+        nb = ttk.Notebook(dlg)
+        nb.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        # --- Tab 1: Faltantes en Fudo ---
+        tab_falt = ttk.Frame(nb, padding=6)
+        nb.add(tab_falt, text=f"Faltantes en Fudo ({len(faltantes)})")
         cols = ("fecha", "proveedor", "numero", "monto", "archivo")
-        tree = ttk.Treeview(frame_tbl, columns=cols, show="headings", height=14)
+        tree = ttk.Treeview(tab_falt, columns=cols, show="headings", height=14)
         for col, txt, w, anc in (
             ("fecha", "Fecha", 100, "center"),
             ("proveedor", "Proveedor", 230, "w"),
             ("numero", "Comprobante", 140, "center"),
             ("monto", "Monto", 120, "e"),
-            ("archivo", "Archivo", 250, "w"),
+            ("archivo", "Archivo", 280, "w"),
         ):
             tree.heading(col, text=txt)
             tree.column(col, width=w, anchor=anc)
-
-        scroll = ttk.Scrollbar(frame_tbl, orient="vertical", command=tree.yview)
+        scroll = ttk.Scrollbar(tab_falt, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-
         for c in faltantes:
             tree.insert(
                 "",
@@ -986,6 +1020,72 @@ class TabHistorialCalendario(ttk.Frame):
                     c.get("numero_norm") or "",
                     f"${float(c.get('monto') or 0.0):,.2f}",
                     c.get("archivo") or "",
+                ),
+            )
+
+        # --- Tab 2: Leídos de Fudo ---
+        tab_fudo = ttk.Frame(nb, padding=6)
+        nb.add(tab_fudo, text=f"Leídos de Fudo ({len(lista_fudo)})")
+        cols_f = ("fecha", "proveedor", "numero", "monto", "id", "desc")
+        tree_f = ttk.Treeview(tab_fudo, columns=cols_f, show="headings", height=14)
+        for col, txt, w, anc in (
+            ("fecha", "Fecha", 95, "center"),
+            ("proveedor", "Proveedor", 200, "w"),
+            ("numero", "Comprobante", 125, "center"),
+            ("monto", "Monto", 110, "e"),
+            ("id", "ID Fudo", 75, "center"),
+            ("desc", "Descripción", 270, "w"),
+        ):
+            tree_f.heading(col, text=txt)
+            tree_f.column(col, width=w, anchor=anc)
+        scroll_f = ttk.Scrollbar(tab_fudo, orient="vertical", command=tree_f.yview)
+        tree_f.configure(yscrollcommand=scroll_f.set)
+        tree_f.pack(side="left", fill="both", expand=True)
+        scroll_f.pack(side="right", fill="y")
+        for g in sorted(lista_fudo, key=lambda x: getattr(x, "fecha_iso", ""), reverse=True):
+            tree_f.insert(
+                "",
+                "end",
+                values=(
+                    getattr(g, "fecha_iso", "") or "(vacía)",
+                    getattr(g, "proveedor_nombre", "") or (f"ID:{g.proveedor_id}" if getattr(g, "proveedor_id", None) else "(vacío)"),
+                    getattr(g, "numero_comprobante", "") or "",
+                    f"${float(getattr(g, 'monto', 0.0) or 0.0):,.2f}",
+                    getattr(g, "fudo_id", "") or "",
+                    (getattr(g, "descripcion", "") or "")[:90],
+                ),
+            )
+
+        # --- Tab 3: Coincidentes ---
+        tab_ok = ttk.Frame(nb, padding=6)
+        nb.add(tab_ok, text=f"Coincidentes ({len(coincidentes)})")
+        cols_ok = ("fecha", "proveedor", "monto", "motivo", "fudo_id")
+        tree_ok = ttk.Treeview(tab_ok, columns=cols_ok, show="headings", height=14)
+        for col, txt, w, anc in (
+            ("fecha", "Fecha", 100, "center"),
+            ("proveedor", "Proveedor", 250, "w"),
+            ("monto", "Monto", 120, "e"),
+            ("motivo", "Criterio de cruce", 200, "w"),
+            ("fudo_id", "ID Fudo", 90, "center"),
+        ):
+            tree_ok.heading(col, text=txt)
+            tree_ok.column(col, width=w, anchor=anc)
+        scroll_ok = ttk.Scrollbar(tab_ok, orient="vertical", command=tree_ok.yview)
+        tree_ok.configure(yscrollcommand=scroll_ok.set)
+        tree_ok.pack(side="left", fill="both", expand=True)
+        scroll_ok.pack(side="right", fill="y")
+        for item in coincidentes:
+            loc = item["local"]
+            fg = item["fudo"]
+            tree_ok.insert(
+                "",
+                "end",
+                values=(
+                    loc.get("fecha_iso") or loc.get("fecha") or "",
+                    loc.get("proveedor_display") or "Sin identificar",
+                    f"${float(loc.get('monto') or 0.0):,.2f}",
+                    item.get("motivo") or "",
+                    getattr(fg, "fudo_id", "") or "",
                 ),
             )
 
@@ -1011,6 +1111,32 @@ class TabHistorialCalendario(ttk.Frame):
             ):
                 os.startfile(destino)
 
+        def _ver_diagnostico_json():
+            d_win = tk.Toplevel(dlg)
+            d_win.title("Diagnóstico JSON de Fudo /expenses")
+            d_win.geometry("760x500")
+            d_win.transient(dlg)
+            txt = tk.Text(d_win, wrap="word", font=("Consolas", 9))
+            sc = ttk.Scrollbar(d_win, orient="vertical", command=txt.yview)
+            txt.configure(yscrollcommand=sc.set)
+            txt.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+            sc.pack(side="right", fill="y", padx=(0, 8), pady=8)
+            resumen = {
+                "ruta_usada": info_diag.get("ruta_usada"),
+                "total_crudos": info_diag.get("total_crudos"),
+                "total_filtrados": info_diag.get("total_filtrados"),
+                "con_atributos": info_diag.get("con_atributos"),
+                "con_fecha": con_fecha,
+                "con_monto": con_monto,
+                "con_proveedor": con_prov,
+                "con_numero": con_nro,
+                "intentos": info_diag.get("intentos"),
+                "muestra_raw": info_diag.get("muestra_raw"),
+            }
+            contenido = json.dumps(resumen, indent=2, ensure_ascii=False, default=str)
+            txt.insert("1.0", contenido)
+            txt.configure(state="disabled")
+
         btn_exp = ttk.Button(
             btns,
             text=f"📥 Exportar {len(faltantes)} faltante(s) a Excel Fudo",
@@ -1019,5 +1145,11 @@ class TabHistorialCalendario(ttk.Frame):
             state="normal" if faltantes else "disabled",
         )
         btn_exp.pack(side="left")
+        ttk.Button(
+            btns,
+            text="🔎 Ver diagnóstico JSON",
+            style="Action.TButton",
+            command=_ver_diagnostico_json,
+        ).pack(side="left", padx=8)
         ttk.Button(btns, text="Cerrar", command=dlg.destroy).pack(side="right")
 

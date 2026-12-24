@@ -157,3 +157,53 @@ def test_conciliar_comprobantes_con_fudo():
     assert res["faltantes"][0]["archivo"] == "t3.jpg"
     assert len(res["solo_en_fudo"]) == 1
     assert res["solo_en_fudo"][0].fudo_id == "e3"
+
+
+def test_normalizar_gasto_montos_variados():
+    g1 = _normalizar_gasto_jsonapi(
+        {"id": "10", "type": "expense", "attributes": {"date": "2026-12-23", "amount": -12000.0}}
+    )
+    assert g1 is not None and g1.monto == 12000.0
+
+    g2 = _normalizar_gasto_jsonapi(
+        {"id": "11", "type": "expense", "attributes": {"dueDate": "2026-12-23T00:00:00Z", "total": "1.758.260,00"}}
+    )
+    assert g2 is not None and g2.monto == 1758260.0 and g2.fecha_iso == "2026-12-23"
+
+
+def test_listar_gastos_reintenta_si_solo_ids_y_completa_proveedor():
+    from fudo.fudo_api import ProveedorFudo
+
+    cli = ClienteFudoAPI(api_key="k", api_secret="s", mock_mode=False)
+    solo_ids = [{"id": "1", "type": "expense"}]
+    con_attrs = [
+        {
+            "id": "1",
+            "type": "expense",
+            "attributes": {"date": "2026-12-23", "amount": 12000.0, "receiptNumber": "112077"},
+            "relationships": {"provider": {"data": {"type": "provider", "id": "p9"}}},
+        }
+    ]
+    llamadas = []
+
+    def fake_get(ruta, page_size=250, max_paginas=10):
+        llamadas.append(ruta)
+        if len(llamadas) == 1:
+            return solo_ids, []
+        return con_attrs, []
+
+    with (
+        patch.object(cli, "_get_paginado", side_effect=fake_get),
+        patch.object(cli, "listar_proveedores", return_value=[ProveedorFudo("p9", "Abuelo Francisco")]),
+    ):
+        gastos = cli.listar_gastos(desde_iso="2026-12-01", hasta_iso="2026-12-31")
+
+    assert len(llamadas) == 2
+    assert len(gastos) == 1
+    assert gastos[0].monto == 12000.0
+    assert gastos[0].proveedor_nombre == "Abuelo Francisco"
+    assert cli.ultimo_diag_gastos["con_fecha"] == 1
+    assert cli.ultimo_diag_gastos["con_monto"] == 1
+    assert cli.ultimo_diag_gastos["con_proveedor"] == 1
+    assert len(cli.ultimo_diag_gastos["intentos"]) == 2
+

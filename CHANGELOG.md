@@ -2,6 +2,13 @@
 
 All notable changes to **FudoExtractor** are documented in this file.
 
+## [2.5.5] - 2026-12-23
+### Fixed
+- **Fudo `/expenses` sparse fieldsets & amount parsing**: Updated `ClienteFudoAPI.listar_gastos` to request `fields[expense]`/`fields[expenses]`/`fields[provider]`/`fields[expenseCategory]`, retry automatically when Fudo returns HTTP 400/422 or ID-only records without date/amount, fall back to `/providers` for missing provider names, handle negative/localized string amounts (`_a_monto_gasto`), and support additional field aliases.
+### Added
+- **Reconciliation diagnostics UI**: Added field coverage summary (`Con fecha`, `Con monto > 0`, `Con proveedor`, `Con nro`), 3-tab dialog (**Faltantes en Fudo**, **Leídos de Fudo**, **Coincidentes**), and **🔎 Ver diagnóstico JSON** popup in `fudo/tab_historial.py`.
+- Added unit tests for ID-only retry, negative/localized amounts, provider fallback, and diagnostics.
+
 ## [2.5.4] - 2026-12-23
 ### Changed
 - **Hide console window**: Set `console=False` in `FudoExtractor.spec` and switched `iniciar_gui.bat` to `pythonw.exe`/`pythonw` so only the GUI window opens.

@@ -288,6 +288,32 @@ def _crear_mock_gastos() -> List[GastoFudo]:
     ]
 
 
+def _a_monto_gasto(valor: Any) -> float:
+    """Convierte montos numéricos o strings (con coma/punto o signo negativo) a float positivo."""
+    if valor is None or isinstance(valor, bool):
+        return 0.0
+    if isinstance(valor, (int, float)):
+        return round(abs(float(valor)), 2)
+    s = str(valor).strip().replace("$", "").replace(" ", "")
+    if not s:
+        return 0.0
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        partes = s.split(",")
+        if len(partes) == 2 and len(partes[1]) <= 2:
+            s = s.replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    try:
+        return round(abs(float(s)), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _normalizar_gasto_jsonapi(
     item: Dict[str, Any],
     incluidos_map: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
@@ -295,20 +321,63 @@ def _normalizar_gasto_jsonapi(
     fid = str(item.get("id") or "").strip()
     if not fid:
         return None
-    attrs = item.get("attributes") or item
-    rels = item.get("relationships") or {}
+    attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else item
+    rels = item.get("relationships") if isinstance(item.get("relationships"), dict) else {}
     incl = incluidos_map or {}
 
-    fecha_raw = _extraer_attr(attrs, "date", "expenseDate", "expense_date", "createdAt", "created_at", default="")
+    fecha_raw = _extraer_attr(
+        attrs,
+        "date",
+        "expenseDate",
+        "expense_date",
+        "dueDate",
+        "due_date",
+        "createdAt",
+        "created_at",
+        "paymentDate",
+        "payment_date",
+        default="",
+    )
     fecha_iso = _extraer_fecha_iso(fecha_raw)
-    monto = round(_a_float(_extraer_attr(attrs, "amount", "total", "monto", default=0.0), 0.0), 2)
-    nro = str(_extraer_attr(attrs, "receiptNumber", "receipt_number", "number", "numero", default="") or "").strip()
-    desc = str(_extraer_attr(attrs, "description", "comment", "detail", "notes", default="") or "").strip()
-    estado = str(_extraer_attr(attrs, "status", "state", default="") or "").strip()
+    monto = _a_monto_gasto(
+        _extraer_attr(
+            attrs,
+            "amount",
+            "total",
+            "totalAmount",
+            "total_amount",
+            "monto",
+            "price",
+            "value",
+            default=0.0,
+        )
+    )
+    nro = str(
+        _extraer_attr(
+            attrs,
+            "receiptNumber",
+            "receipt_number",
+            "invoiceNumber",
+            "invoice_number",
+            "voucherNumber",
+            "voucher_number",
+            "number",
+            "numero",
+            default="",
+        )
+        or ""
+    ).strip()
+    desc = str(
+        _extraer_attr(attrs, "description", "comment", "comments", "detail", "notes", default="") or ""
+    ).strip()
+    estado = str(
+        _extraer_attr(attrs, "status", "state", "paymentStatus", "payment_status", default="") or ""
+    ).strip()
 
     prov_id: Optional[str] = None
     prov_nom = ""
-    rel_prov = ((rels.get("provider") or {}).get("data")) or {}
+    rel_prov_obj = rels.get("provider")
+    rel_prov = rel_prov_obj.get("data") if isinstance(rel_prov_obj, dict) else {}
     if isinstance(rel_prov, dict) and rel_prov.get("id"):
         prov_id = str(rel_prov["id"]).strip()
         p_tipo = str(rel_prov.get("type") or "provider").lower()
@@ -321,7 +390,8 @@ def _normalizar_gasto_jsonapi(
         prov_nom = str(_extraer_attr(attrs, "providerName", "provider_name", default="") or "").strip()
 
     cat_nom = ""
-    rel_cat = ((rels.get("expenseCategory") or rels.get("expense-category") or {}).get("data")) or {}
+    rel_cat_obj = rels.get("expenseCategory") or rels.get("expense-category") or rels.get("expense_category")
+    rel_cat = rel_cat_obj.get("data") if isinstance(rel_cat_obj, dict) else {}
     if isinstance(rel_cat, dict) and rel_cat.get("id"):
         cid = str(rel_cat["id"]).strip()
         c_tipo = str(rel_cat.get("type") or "expense-category").lower()
@@ -556,6 +626,7 @@ class ClienteFudoAPI:
         self._mock_items: List[ItemFudoStock] = _crear_mock_catalogo()
         self._mock_proveedores: List[ProveedorFudo] = _crear_mock_proveedores()
         self._mock_gastos: List[GastoFudo] = _crear_mock_gastos()
+        self.ultimo_diag_gastos: Dict[str, Any] = {}
 
     @property
     def tiene_credenciales(self) -> bool:
@@ -798,40 +869,116 @@ class ClienteFudoAPI:
             res_mock = list(self._mock_gastos)
             res_mock = [g for g in res_mock if not g.fecha_iso or g.fecha_iso >= desde_iso]
             res_mock = [g for g in res_mock if not g.fecha_iso or g.fecha_iso <= hasta_iso]
+            self.ultimo_diag_gastos = {
+                "ruta_usada": "mock",
+                "total_crudos": len(res_mock),
+                "total_filtrados": len(res_mock),
+                "con_atributos": len(res_mock),
+                "con_fecha": sum(1 for g in res_mock if g.fecha_iso),
+                "con_monto": sum(1 for g in res_mock if g.monto > 0),
+                "con_proveedor": sum(1 for g in res_mock if g.proveedor_nombre),
+                "con_numero": sum(1 for g in res_mock if g.numero_comprobante),
+                "intentos": [("mock", f"ok:{len(res_mock)}")],
+                "muestra_raw": [],
+            }
             return res_mock
 
-        candidatos: List[str] = []
+        # Fudo devuelve solo IDs en /expenses si no se piden los atributos con fields[...]
+        f_exp_singular = (
+            "fields[expense]=amount,date,dueDate,description,status,receiptNumber,createdAt,provider,expenseCategory"
+            "&fields[provider]=name&fields[expenseCategory]=name"
+        )
+        f_exp_solo_attrs = (
+            "fields[expense]=amount,date,dueDate,description,status,receiptNumber"
+            "&fields[provider]=name&fields[expenseCategory]=name"
+        )
+        f_exp_min = (
+            "fields[expense]=amount,date,description,status,receiptNumber"
+        )
+        f_exp_plural = (
+            "fields[expenses]=amount,date,dueDate,description,status,receiptNumber,createdAt,provider,expenseCategory"
+            "&fields[providers]=name&fields[expenseCategories]=name"
+        )
+        f_exp_plural_solo = (
+            "fields[expenses]=amount,date,dueDate,description,status,receiptNumber"
+        )
+        f_exp_snake = (
+            "fields[expense]=amount,date,due_date,description,status,receipt_number,created_at"
+        )
+
         base = "expenses?include=provider,expenseCategory"
-        candidatos.append(
-            f"{base}&filter[date]=and(gte.{desde_iso},lte.{hasta_iso})&sort=-date"
-        )
-        candidatos.append(
-            f"{base}&filter[date]=and(gte.{desde_iso},lte.{hasta_iso})"
-        )
-        candidatos.append(f"{base}&sort=-date")
-        candidatos.append(base)
+        filtro_fecha = f"filter[date]=and(gte.{desde_iso},lte.{hasta_iso})"
+        candidatos: List[str] = [
+            f"{base}&{f_exp_singular}&{filtro_fecha}&sort=-date",
+            f"{base}&{f_exp_singular}&{filtro_fecha}",
+            f"{base}&{f_exp_solo_attrs}&{filtro_fecha}",
+            f"{base}&{f_exp_min}&{filtro_fecha}",
+            f"{base}&{f_exp_plural}&{filtro_fecha}",
+            f"{base}&{f_exp_plural_solo}&{filtro_fecha}",
+            f"{base}&{f_exp_snake}&{filtro_fecha}",
+            f"{base}&{f_exp_singular}&sort=-date",
+            f"{base}&{f_exp_solo_attrs}",
+            f"{base}&{f_exp_min}",
+            f"{base}&{f_exp_plural_solo}",
+            f"{base}&{filtro_fecha}&sort=-date",
+            f"{base}&{filtro_fecha}",
+            f"{base}&sort=-date",
+            base,
+        ]
 
         data: List[Dict[str, Any]] = []
         incl: List[Dict[str, Any]] = []
+        ruta_usada = ""
+        fallback: Optional[Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]] = None
+        intentos: List[Tuple[str, str]] = []
         ultimo_err: Optional[Exception] = None
+
         for ruta in candidatos:
             try:
-                data, incl = self._get_paginado(
+                cur_data, cur_incl = self._get_paginado(
                     ruta,
                     page_size=250,
                     max_paginas=max_paginas,
                 )
                 ultimo_err = None
-                break
+                if not cur_data:
+                    intentos.append((ruta, "ok:0"))
+                    ruta_usada = ruta
+                    data, incl = cur_data, cur_incl
+                    break
+
+                # Verificar si los registros realmente vinieron con atributos útiles
+                tiene_attrs_utiles = False
+                for raw_item in cur_data[:10]:
+                    attrs_item = raw_item.get("attributes") if isinstance(raw_item.get("attributes"), dict) else {}
+                    if attrs_item:
+                        g_probe = _normalizar_gasto_jsonapi(raw_item)
+                        if g_probe and (g_probe.fecha_iso or g_probe.monto > 0):
+                            tiene_attrs_utiles = True
+                            break
+
+                if tiene_attrs_utiles:
+                    intentos.append((ruta, f"ok:{len(cur_data)} (con atributos)"))
+                    ruta_usada = ruta
+                    data, incl = cur_data, cur_incl
+                    break
+
+                intentos.append((ruta, f"ok:{len(cur_data)} (sin fecha/monto)"))
+                if fallback is None:
+                    fallback = (ruta, cur_data, cur_incl)
             except Exception as exc:
                 ultimo_err = exc
                 msg = str(exc)
-                # Solo reintentar variante de query ante HTTP 400/422 (parámetro no soportado)
+                # Reintentar variante de query ante HTTP 400/422 (parámetro no soportado)
                 if "HTTP 400" in msg or "HTTP 422" in msg:
+                    code_tag = "HTTP 400" if "HTTP 400" in msg else "HTTP 422"
+                    intentos.append((ruta, code_tag))
                     continue
                 raise
 
-        if ultimo_err is not None:
+        if not data and fallback is not None:
+            ruta_usada, data, incl = fallback
+        elif not data and not ruta_usada and ultimo_err is not None:
             raise ultimo_err
 
         incl_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -842,7 +989,10 @@ class ClienteFudoAPI:
                 incl_map[(otipo, oid)] = obj
 
         gastos: List[GastoFudo] = []
+        con_attrs = 0
         for raw in data:
+            if isinstance(raw.get("attributes"), dict) and raw.get("attributes"):
+                con_attrs += 1
             g = _normalizar_gasto_jsonapi(raw, incl_map)
             if g is None:
                 continue
@@ -851,6 +1001,29 @@ class ClienteFudoAPI:
             if hasta_iso and g.fecha_iso and g.fecha_iso > hasta_iso:
                 continue
             gastos.append(g)
+
+        # Contingencia: si faltan nombres de proveedor pero hay IDs, completar desde /providers
+        if any(g.proveedor_id and not g.proveedor_nombre for g in gastos):
+            try:
+                provs_map = {p.fudo_id: p.nombre for p in self.listar_proveedores()}
+                for g in gastos:
+                    if g.proveedor_id and not g.proveedor_nombre:
+                        g.proveedor_nombre = provs_map.get(g.proveedor_id, "")
+            except Exception:
+                pass
+
+        self.ultimo_diag_gastos = {
+            "ruta_usada": ruta_usada,
+            "total_crudos": len(data),
+            "total_filtrados": len(gastos),
+            "con_atributos": con_attrs,
+            "con_fecha": sum(1 for g in gastos if g.fecha_iso),
+            "con_monto": sum(1 for g in gastos if g.monto > 0),
+            "con_proveedor": sum(1 for g in gastos if g.proveedor_nombre),
+            "con_numero": sum(1 for g in gastos if g.numero_comprobante),
+            "intentos": intentos,
+            "muestra_raw": data[:2],
+        }
         return gastos
 
     def listar_inventario_completo(self, *, solo_con_stock: bool = False) -> Tuple[List[ItemFudoStock], List[str]]:
