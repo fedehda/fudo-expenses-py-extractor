@@ -23,7 +23,13 @@ from .fechas import (
     extraer_pistas_fecha_archivo,
 )
 from .huella import Candidato, rankear, senales_de
-from .imagen import abrir_imagen, hash_archivo, optimizar_para_ia
+from .imagen import (
+    abrir_imagen,
+    detectar_rotacion_local,
+    hash_archivo,
+    normalizar_rotacion_grados,
+    optimizar_para_ia,
+)
 from .memoria import Memoria
 from .ocr_offline import extraer_con_ocr_offline
 from .precios import (
@@ -214,6 +220,7 @@ class ResultadoProcesamiento:
     duplicado_probable: Optional[InfoDuplicado] = None
     proveedores_excluidos: List[str] = field(default_factory=list)
     sugerencias_escala: List[SugerenciaEscala] = field(default_factory=list)
+    rotacion_grados: Optional[int] = None
 
 
 class RouterTickets:
@@ -929,6 +936,17 @@ class RouterTickets:
                 "monto_total": monto_float,
             }
 
+        rot_ext = getattr(extraccion, "rotacion_grados", None) if extraccion is not None else None
+        if rot_ext is not None:
+            rotacion_grados: Optional[int] = normalizar_rotacion_grados(rot_ext)
+        elif img_completa is not None and (
+            estrategia_usada == "OCR_OFFLINE" or "QR_ARCA (OFFLINE)" in estrategia_usada
+        ):
+            rot_det = detectar_rotacion_local(img_completa)
+            rotacion_grados = rot_det if rot_det else None
+        else:
+            rotacion_grados = None
+
         res = ResultadoProcesamiento(
             archivo=ruta,
             hash_sha256=h,
@@ -959,6 +977,7 @@ class RouterTickets:
             duplicado_probable=duplicado_probable,
             proveedores_excluidos=res_reg_id.proveedores_excluidos,
             sugerencias_escala=sugerencias_escala,
+            rotacion_grados=rotacion_grados,
         )
 
         # Si el pop-up interactivo está esperando revisar este ticket, diferir escritura en BD hasta que el usuario decida
@@ -1078,6 +1097,7 @@ class RouterTickets:
             caja=caja_final,
             comentario=fila.get("comentario"),
             proveedor_nombre=proveedor_final,
+            rotacion_grados=res.rotacion_grados,
         )
         res.persistido = True
 
@@ -1167,6 +1187,8 @@ class RouterTickets:
             res.saldo_anterior = correcciones["saldo_anterior"]
         if "saldo_actual" in correcciones:
             res.saldo_actual = correcciones["saldo_actual"]
+        if "rotacion_grados" in correcciones and correcciones["rotacion_grados"] is not None:
+            res.rotacion_grados = normalizar_rotacion_grados(correcciones["rotacion_grados"])
 
         fecha_pago_val = None if fila.get("fecha_pago") is None and "fecha_pago" in fila else fecha_str
         res.fila_gastos = {

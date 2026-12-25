@@ -2,6 +2,12 @@
 
 All notable changes to **FudoExtractor** are documented in this file.
 
+## [2.5.7] - 2026-12-25
+### Added
+- **Non-destructive automatic image rotation**: Added `rotacion_grados` (`0` / `90` / `180` / `270` clockwise) across `ExtraccionComprobante` (`fudo/esquema.py`), AI prompt (`fudo/extractores.py`), `normalizar_rotacion_grados` / `detectar_rotacion_local` Tesseract OSD fallback (`fudo/imagen.py`), SQLite migration & helpers (`fudo/memoria.py`), and `RouterTickets` (`fudo/router.py`), preserving original file SHA-256 hashes for duplicate detection.
+- **Viewer auto-rotation & manual controls**: Updated `VisorComprobanteFrame` (`fudo/visor_comprobante.py`) with `↺` (`-90°`), `↻` (`+90°`), and `🧭 Auto` buttons, rotated-dimension zoom handling, and automatic persistence wired into `fudo/popup_revision.py` and `fudo/tab_historial.py` (`DialogoEditarComprobante`).
+- Added unit tests in `pruebas/unit/test_rotacion_imagen.py`.
+
 ## [2.5.6] - 2026-12-23
 ### Added
 - **Scale-difference detection in Fudo reconciliation**: `conciliar_comprobantes_con_fudo` now performs a second pass to detect `×10`/`×100`/`×1000` (and `÷10`/`÷100`/`÷1000`) mismatches with the same date and provider/receipt number, placing them in `posibles_escala` instead of `faltantes`.

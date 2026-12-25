@@ -119,6 +119,7 @@ def construir_prompt(
         "email, redes, dirección, texto preimpreso o sello del encabezado, tipo y numeración del talonario, y una descripción "
         "visual breve. Es clave para reconocer al proveedor la próxima vez.",
         "- Si un dato no se ve, usá null. No inventes.",
+        "- rotacion_grados: devolvé 0 si la imagen ya está derecha, 90 si hay que girarla 90° en sentido horario (el encabezado quedó a la izquierda), 180 si está cabeza abajo o 270 si hay que girarla 90° en sentido antihorario (el encabezado quedó a la derecha).",
         "",
         "Categorías válidas de Fudo (categoria_fudo_sugerida debe ser una de estas, textual): " + "; ".join(catalogo.categorias),
     ]

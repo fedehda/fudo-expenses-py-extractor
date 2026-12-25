@@ -3,9 +3,49 @@ import hashlib
 import io
 import mimetypes
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from PIL import Image, ImageOps
+
+
+def normalizar_rotacion_grados(valor: Any) -> int:
+    """Normaliza un ángulo en sentido horario a {0, 90, 180, 270}."""
+    if valor is None or isinstance(valor, bool):
+        return 0
+    try:
+        ang = float(str(valor).strip().replace("°", ""))
+    except (TypeError, ValueError):
+        return 0
+    cuarto = int(round(ang / 90.0)) % 4
+    return cuarto * 90
+
+
+def detectar_rotacion_local(img: Optional[Image.Image], min_confianza: float = 2.0) -> int:
+    """Detecta orientación en sentido horario (0/90/180/270) usando Tesseract OSD si está disponible.
+
+    Nunca lanza excepción: devuelve 0 si Tesseract/OSD no está instalado o la confianza es baja.
+    """
+    if img is None:
+        return 0
+    try:
+        import pytesseract  # type: ignore
+
+        work = img.convert("L")
+        max_lado = 1200
+        if max(work.size) > max_lado:
+            factor = max_lado / max(work.size)
+            work = work.resize(
+                (max(1, int(work.width * factor)), max(1, int(work.height * factor))),
+                Image.Resampling.LANCZOS,
+            )
+        osd = pytesseract.image_to_osd(work, output_type=pytesseract.Output.DICT)
+        conf = float(osd.get("orientation_conf") or 0.0)
+        if conf < min_confianza:
+            return 0
+        # pytesseract OSD devuelve "rotate": grados en sentido horario para enderezar.
+        return normalizar_rotacion_grados(osd.get("rotate"))
+    except Exception:
+        return 0
 
 
 def hash_archivo(ruta: Path) -> str:

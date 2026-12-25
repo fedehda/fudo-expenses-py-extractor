@@ -3,15 +3,15 @@ import os
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
-from typing import Optional
+from typing import Callable, Optional
 
 from PIL import Image, ImageTk
 
-from .imagen import abrir_imagen
+from .imagen import abrir_imagen, detectar_rotacion_local, normalizar_rotacion_grados
 
 
 class VisorComprobanteFrame(ttk.LabelFrame):
-    """Panel lateral con zoom, rotación, ajuste y apertura en visor del sistema."""
+    """Panel lateral con zoom, rotación manual/automática, ajuste y apertura en visor del sistema."""
 
     def __init__(
         self,
@@ -20,10 +20,15 @@ class VisorComprobanteFrame(ttk.LabelFrame):
         *,
         text: str = " Comprobante Original ",
         mensaje_ausente: Optional[str] = None,
+        angulo_inicial: Optional[int] = None,
+        auto_rotar: bool = True,
+        on_rotacion_cambiada: Optional[Callable[[int], None]] = None,
     ):
         super().__init__(parent, text=text, padding=6)
         self.ruta_archivo: Optional[Path] = Path(ruta_archivo) if ruta_archivo else None
         self._mensaje_ausente = mensaje_ausente
+        self._auto_rotar = auto_rotar
+        self.on_rotacion_cambiada = on_rotacion_cambiada
 
         self._img_original: Optional[Image.Image] = None
         self._angulo = 0
@@ -33,33 +38,65 @@ class VisorComprobanteFrame(ttk.LabelFrame):
         self._cont_cuerpo: Optional[tk.Widget] = None
 
         self._construir_toolbar()
-        self.cargar_archivo(self.ruta_archivo, mensaje_ausente=self._mensaje_ausente)
+        self.cargar_archivo(
+            self.ruta_archivo,
+            mensaje_ausente=self._mensaje_ausente,
+            angulo_inicial=angulo_inicial,
+            auto_rotar=auto_rotar,
+        )
         self.bind("<Destroy>", self._on_destroy, add="+")
+
+    @property
+    def angulo(self) -> int:
+        return self._angulo
+
+    @property
+    def tiene_imagen(self) -> bool:
+        return self._img_original is not None
 
     def _construir_toolbar(self):
         toolbar = ttk.Frame(self)
         toolbar.pack(fill="x", pady=(0, 6))
 
         self.btn_zoom_mas = ttk.Button(
-            toolbar, text="🔍+", width=5, command=lambda: self._cambiar_zoom(1.25)
+            toolbar, text="🔍+", width=4, command=lambda: self._cambiar_zoom(1.25)
         )
-        self.btn_zoom_mas.pack(side="left", padx=2)
+        self.btn_zoom_mas.pack(side="left", padx=1)
 
         self.btn_zoom_menos = ttk.Button(
-            toolbar, text="🔍-", width=5, command=lambda: self._cambiar_zoom(0.8)
+            toolbar, text="🔍-", width=4, command=lambda: self._cambiar_zoom(0.8)
         )
-        self.btn_zoom_menos.pack(side="left", padx=2)
+        self.btn_zoom_menos.pack(side="left", padx=1)
 
-        self.btn_rotar = ttk.Button(toolbar, text="↻ Rotar", width=8, command=self._rotar_imagen)
-        self.btn_rotar.pack(side="left", padx=2)
+        self.btn_rotar_izq = ttk.Button(
+            toolbar, text="↺", width=3, command=lambda: self._rotar_paso(-90)
+        )
+        self.btn_rotar_izq.pack(side="left", padx=1)
 
-        self.btn_ajustar = ttk.Button(toolbar, text="Ajustar", width=8, command=self._ajustar_imagen)
-        self.btn_ajustar.pack(side="left", padx=2)
+        self.btn_rotar = ttk.Button(
+            toolbar, text="↻", width=3, command=lambda: self._rotar_paso(90)
+        )
+        self.btn_rotar.pack(side="left", padx=1)
+
+        self.btn_auto_rotar = ttk.Button(
+            toolbar, text="🧭 Auto", width=7, command=self._auto_rotar_ahora
+        )
+        self.btn_auto_rotar.pack(side="left", padx=2)
+
+        self.btn_ajustar = ttk.Button(toolbar, text="Ajustar", width=7, command=self._ajustar_imagen)
+        self.btn_ajustar.pack(side="left", padx=1)
 
         self.btn_abrir = ttk.Button(toolbar, text="Abrir archivo", command=self._abrir_externo)
         self.btn_abrir.pack(side="right", padx=2)
 
-    def cargar_archivo(self, ruta_archivo: Optional[Path], *, mensaje_ausente: Optional[str] = None):
+    def cargar_archivo(
+        self,
+        ruta_archivo: Optional[Path],
+        *,
+        mensaje_ausente: Optional[str] = None,
+        angulo_inicial: Optional[int] = None,
+        auto_rotar: Optional[bool] = None,
+    ):
         if self._cont_cuerpo is not None:
             self._unbind_scroll()
             self._cont_cuerpo.destroy()
@@ -71,11 +108,27 @@ class VisorComprobanteFrame(ttk.LabelFrame):
 
         self.ruta_archivo = Path(ruta_archivo) if ruta_archivo else None
         self._mensaje_ausente = mensaje_ausente or self._mensaje_ausente
+        usar_auto = self._auto_rotar if auto_rotar is None else auto_rotar
         existe = bool(self.ruta_archivo and self.ruta_archivo.exists())
         self._img_original = abrir_imagen(self.ruta_archivo) if existe and self.ruta_archivo else None
 
+        if self._img_original is not None:
+            if angulo_inicial is not None:
+                self._angulo = normalizar_rotacion_grados(angulo_inicial)
+            elif usar_auto:
+                self._angulo = detectar_rotacion_local(self._img_original)
+                if self._angulo != 0 and self.on_rotacion_cambiada:
+                    self.on_rotacion_cambiada(self._angulo)
+
         estado_img = "normal" if self._img_original is not None else "disabled"
-        for btn in (self.btn_zoom_mas, self.btn_zoom_menos, self.btn_rotar, self.btn_ajustar):
+        for btn in (
+            self.btn_zoom_mas,
+            self.btn_zoom_menos,
+            self.btn_rotar_izq,
+            self.btn_rotar,
+            self.btn_auto_rotar,
+            self.btn_ajustar,
+        ):
             btn.configure(state=estado_img)
         self.btn_abrir.configure(state="normal" if existe else "disabled")
 
@@ -180,15 +233,32 @@ class VisorComprobanteFrame(ttk.LabelFrame):
         if self._zoom is None:
             cw = max(self.canvas_img.winfo_width(), 420)
             ch = max(self.canvas_img.winfo_height(), 460)
-            self._zoom = min((cw - 16) / self._img_original.width, (ch - 16) / self._img_original.height, 1.0)
+            iw, ih = self._img_original.width, self._img_original.height
+            if self._angulo % 180 == 90:
+                iw, ih = ih, iw
+            self._zoom = min((cw - 16) / iw, (ch - 16) / ih, 1.0)
         self._zoom = max(0.15, min(4.0, self._zoom * factor))
         self._refrescar_imagen()
 
-    def _rotar_imagen(self):
+    def _rotar_paso(self, delta: int):
         if self._img_original is None:
             return
-        self._angulo = (self._angulo + 90) % 360
+        self._angulo = (self._angulo + delta) % 360
         self._refrescar_imagen()
+        if self.on_rotacion_cambiada:
+            self.on_rotacion_cambiada(self._angulo)
+
+    def _rotar_imagen(self):
+        self._rotar_paso(90)
+
+    def _auto_rotar_ahora(self):
+        if self._img_original is None:
+            return
+        self._angulo = detectar_rotacion_local(self._img_original)
+        self._zoom = None
+        self._refrescar_imagen()
+        if self.on_rotacion_cambiada:
+            self.on_rotacion_cambiada(self._angulo)
 
     def _ajustar_imagen(self):
         self._zoom = None

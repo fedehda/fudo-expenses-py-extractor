@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .config import Config
 from .huella import Senales
+from .imagen import normalizar_rotacion_grados
 from .precios import (
     ItemHistorico,
     ResumenProducto,
@@ -98,6 +99,7 @@ class Memoria:
                 ("caja", "TEXT"),
                 ("comentario", "TEXT"),
                 ("proveedor_nombre", "TEXT"),
+                ("rotacion_grados", "INTEGER"),
             ):
                 if col_def[0] not in cols_comp:
                     c.execute(f"ALTER TABLE comprobantes ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -537,19 +539,23 @@ class Memoria:
                               medio_pago: Optional[str] = None,
                               caja: Optional[str] = None,
                               comentario: Optional[str] = None,
-                              proveedor_nombre: Optional[str] = None):
+                              proveedor_nombre: Optional[str] = None,
+                              rotacion_grados: Optional[int] = None):
         d = solo_digitos(cuit)
         fecha_iso = formatear_fecha_iso(fecha)
+        rot_norm = normalizar_rotacion_grados(rotacion_grados) if rotacion_grados is not None else None
         with self._conn() as c:
             c.execute("""INSERT OR REPLACE INTO comprobantes
                 (hash, cuit, tipo, numero_norm, fecha, fecha_iso, monto, archivo, lote, proveedor_id, creado,
                  saldo_anterior, saldo_actual, subtotal_neto, impuestos_total, impuestos_detalle,
-                 fecha_original, fecha_origen, reglas_aplicadas, categoria, medio_pago, caja, comentario, proveedor_nombre)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 fecha_original, fecha_origen, reglas_aplicadas, categoria, medio_pago, caja, comentario,
+                 proveedor_nombre, rotacion_grados)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                       (h, d if len(d) == 11 else None, tipo, numero_norm, fecha, fecha_iso, monto, archivo, lote,
                        proveedor_id, datetime.now().isoformat(timespec="seconds"),
                        saldo_anterior, saldo_actual, subtotal_neto, impuestos_total, impuestos_detalle,
-                       fecha_original, fecha_origen, reglas_aplicadas, categoria, medio_pago, caja, comentario, proveedor_nombre))
+                       fecha_original, fecha_origen, reglas_aplicadas, categoria, medio_pago, caja, comentario,
+                       proveedor_nombre, rot_norm))
             c.execute("DELETE FROM pendientes WHERE hash = ?", (h,))
 
     # ------------------------------------------------------------------ cola de pendientes
@@ -1084,6 +1090,7 @@ class Memoria:
         caja: Optional[str] = None,
         comentario: Optional[str] = None,
         fecha_origen: str = "manual",
+        rotacion_grados: Optional[int] = None,
     ) -> bool:
         """Actualiza un comprobante en historial y sincroniza fecha/proveedor en articulos_historico."""
         with self._conn() as c:
@@ -1112,6 +1119,11 @@ class Memoria:
             nuevo_com = comentario if comentario is not None else (
                 row["comentario"] if "comentario" in row.keys() else None
             )
+            nuevo_rot = (
+                normalizar_rotacion_grados(rotacion_grados)
+                if rotacion_grados is not None
+                else (row["rotacion_grados"] if "rotacion_grados" in row.keys() else None)
+            )
             fecha_orig_prev = (
                 row["fecha_original"] if "fecha_original" in row.keys() and row["fecha_original"] else row["fecha_iso"]
             )
@@ -1120,12 +1132,12 @@ class Memoria:
                 UPDATE comprobantes
                 SET fecha = ?, fecha_iso = ?, monto = ?, tipo = ?, numero_norm = ?,
                     proveedor_id = ?, proveedor_nombre = ?, categoria = ?, medio_pago = ?,
-                    caja = ?, comentario = ?, fecha_original = ?, fecha_origen = ?
+                    caja = ?, comentario = ?, fecha_original = ?, fecha_origen = ?, rotacion_grados = ?
                 WHERE hash = ?
             """, (
                 nuevo_fecha, nuevo_fecha_iso, nuevo_monto, nuevo_tipo, nuevo_nro,
                 nuevo_prov_id, nuevo_prov_nom, nuevo_cat, nuevo_mp, nuevo_caja, nuevo_com,
-                fecha_orig_prev, fecha_origen, h,
+                fecha_orig_prev, fecha_origen, nuevo_rot, h,
             ))
 
             # Sincronizar articulos_historico vinculados a este comprobante
@@ -1140,6 +1152,18 @@ class Memoria:
                 WHERE comprobante_hash = ?
             """, (nuevo_fecha, nuevo_fecha_iso, nuevo_prov_id, nuevo_prov_nom, nuevo_tipo, nuevo_nro, h))
             return True
+
+    def actualizar_rotacion_comprobante(self, h: str, rotacion_grados: int) -> bool:
+        """Persiste únicamente la rotación visual (0/90/180/270 horario) sin alterar el hash del archivo."""
+        if not h:
+            return False
+        rot_norm = normalizar_rotacion_grados(rotacion_grados)
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE comprobantes SET rotacion_grados = ? WHERE hash = ?",
+                (rot_norm, h),
+            )
+            return cur.rowcount > 0
 
     def eliminar_comprobante(self, h: str) -> bool:
         """Elimina un comprobante y sus artículos asociados del historial."""

@@ -147,7 +147,16 @@ class DialogoEditarComprobante(tk.Toplevel):
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=10, pady=(8, 4))
 
-        self.visor = VisorComprobanteFrame(paned, self.ruta_archivo, text=" Comprobante Original ")
+        self.visor = VisorComprobanteFrame(
+            paned,
+            self.ruta_archivo,
+            text=" Comprobante Original ",
+            angulo_inicial=self.comp.get("rotacion_grados"),
+            auto_rotar=True,
+            on_rotacion_cambiada=lambda ang: self.memoria.actualizar_rotacion_comprobante(
+                self.comp["hash"], ang
+            ),
+        )
         paned.add(self.visor, weight=5)
 
         cont_der = ttk.LabelFrame(paned, text=" Datos del Comprobante y Productos ", padding=6)
@@ -368,6 +377,7 @@ class DialogoEditarComprobante(tk.Toplevel):
             caja=caja_val,
             comentario=comentario_val or None,
             fecha_origen="editada_historial",
+            rotacion_grados=self.visor.angulo if self.visor.tiene_imagen else self.comp.get("rotacion_grados"),
         )
         self.memoria.reemplazar_articulos_de_comprobante(
             self.comp["hash"],

@@ -99,3 +99,7 @@ class ExtraccionComprobante(BaseModel):
     impuestos: DesgloseImpuestos = Field(default_factory=DesgloseImpuestos)
     huella: Huella = Field(default_factory=Huella)
     legibilidad: Optional[str] = Field(None, description="'buena', 'regular' o 'mala'.")
+    rotacion_grados: Optional[int] = Field(
+        None,
+        description="Ángulo de rotación EN SENTIDO HORARIO (0, 90, 180 o 270) necesario para enderezar la imagen y leerla derecha (90 si el encabezado está a la izquierda, 180 si está cabeza abajo, 270 si está a la derecha; 0 si ya está derecha).",
+    )

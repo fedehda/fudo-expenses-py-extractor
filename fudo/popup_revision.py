@@ -124,7 +124,13 @@ class DialogoRevisionComprobante(tk.Toplevel):
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=10, pady=4)
 
-        self.visor = VisorComprobanteFrame(paned, self.ruta_archivo, text=" Comprobante Original ")
+        self.visor = VisorComprobanteFrame(
+            paned,
+            self.ruta_archivo,
+            text=" Comprobante Original ",
+            angulo_inicial=getattr(self.res, "rotacion_grados", None),
+            auto_rotar=True,
+        )
         paned.add(self.visor, weight=5)
 
         frame_form_cont = ttk.LabelFrame(paned, text=" Corrección Rápida y Memoria ", padding=6)
@@ -680,6 +686,8 @@ class DialogoRevisionComprobante(tk.Toplevel):
         }
         if saldo_ant is not None:
             correcciones["saldo_anterior"] = saldo_ant
+        if self.visor.tiene_imagen:
+            correcciones["rotacion_grados"] = self.visor.angulo
 
         self.decision = DecisionRevision(
             accion="confirmar",
