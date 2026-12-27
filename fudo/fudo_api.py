@@ -152,7 +152,7 @@ def _request_json(
     timeout: int = 25,
 ) -> Tuple[int, Dict[str, Any], str]:
     """Ejecuta petición HTTP JSON con SSL certifi y contingencia curl.exe en Windows."""
-    body_text = json.dumps(payload, ensure_ascii=False) if payload is not None else None
+    body_text = json.dumps(payload, ensure_ascii=True) if payload is not None else None
     body_bytes = body_text.encode("utf-8") if body_text is not None else None
     hdrs = {"Accept": "application/json", **headers}
     if body_bytes is not None and "Content-Type" not in hdrs:
@@ -1177,22 +1177,52 @@ class ClienteFudoAPI:
             }
         }
         try:
-            headers = {
-                **self._headers_auth(),
-                "Content-Type": "application/vnd.api+json",
-                "Accept": "application/vnd.api+json, application/json",
-            }
-            status, parsed, raw = _request_json("PATCH", url, headers=headers, payload=body, timeout=self.timeout)
-            if 200 <= status < 300:
-                return ResultadoPatchFudo(
-                    ok=True,
-                    fudo_tipo=tipo,
-                    fudo_id=str(fudo_id),
-                    estado="aplicado_api",
-                    http_status=status,
-                    mensaje="Actualizado correctamente en Fudo.",
-                    respuesta=parsed,
+            intentos_headers = [
+                {
+                    **self._headers_auth(),
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                {
+                    **self._headers_auth(),
+                    "Content-Type": "application/vnd.api+json",
+                    "Accept": "application/vnd.api+json, application/json",
+                },
+            ]
+            status, parsed, raw = 0, {}, ""
+            ct_usado = intentos_headers[0]["Content-Type"]
+            for idx, headers in enumerate(intentos_headers):
+                ct_usado = headers["Content-Type"]
+                status, parsed, raw = _request_json(
+                    "PATCH", url, headers=headers, payload=body, timeout=self.timeout
                 )
+                if 200 <= status < 300:
+                    return ResultadoPatchFudo(
+                        ok=True,
+                        fudo_tipo=tipo,
+                        fudo_id=str(fudo_id),
+                        estado="aplicado_api",
+                        http_status=status,
+                        mensaje="Actualizado correctamente en Fudo.",
+                        respuesta=parsed,
+                    )
+                raw_low = (raw or "").lower()
+                reintentar_ct = (
+                    idx == 0
+                    and (
+                        status == 415
+                        or (
+                            status == 400
+                            and (
+                                "missing required keys: data" in raw_low
+                                or "unsupported media" in raw_low
+                                or "content-type" in raw_low
+                            )
+                        )
+                    )
+                )
+                if not reintentar_ct:
+                    break
             sin_perm = _es_error_permiso_escritura(status)
             return ResultadoPatchFudo(
                 ok=False,
@@ -1204,7 +1234,7 @@ class ClienteFudoAPI:
                 mensaje=(
                     f"Fudo no permitió escritura (HTTP {status}). Usá la exportación CSV/Excel."
                     if sin_perm
-                    else f"Fudo API devolvió HTTP {status}: {raw[:180]}"
+                    else f"Fudo API devolvió HTTP {status} (Content-Type: {ct_usado}): {raw[:220]}"
                 ),
                 respuesta=parsed,
             )

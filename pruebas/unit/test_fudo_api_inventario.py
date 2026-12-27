@@ -117,8 +117,20 @@ class _MockFudoHandler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         length = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+        ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         payload = json.loads(raw)
         if self.path == "/v1alpha1/ingredients/i1":
+            if ct != "application/json":
+                return self._send(
+                    400,
+                    {"errors": [{"status": 400, "source": {"pointer": "root"}, "detail": "root is missing required keys: data"}]},
+                )
+            if not isinstance(payload.get("data"), dict):
+                return self._send(400, {"errors": [{"detail": "missing data"}]})
+            return self._send(200, {"data": payload["data"]})
+        if self.path == "/v1alpha1/products/p_vnd_only":
+            if ct != "application/vnd.api+json":
+                return self._send(415, {"errors": [{"status": 415, "detail": "Unsupported Media Type"}]})
             return self._send(200, {"data": payload.get("data", {})})
         if self.path == "/v1alpha1/products/p403":
             return self._send(403, {"error": "forbidden"})
@@ -153,6 +165,10 @@ def test_fudo_api_jwt_get_patch_y_403_local_http():
 
         r_ok = cli.actualizar_item_stock("ingredient", "i1", stock=20.0, costo=1600.0)
         assert r_ok.ok is True and r_ok.estado == "aplicado_api"
+        assert r_ok.respuesta["data"]["attributes"] == {"stock": 20.0, "cost": 1600.0}
+
+        r_vnd = cli.actualizar_item_stock("product", "p_vnd_only", stock=0.0)
+        assert r_vnd.ok is True and r_vnd.estado == "aplicado_api"
 
         r_403 = cli.actualizar_item_stock("product", "p403", stock=5.0)
         assert r_403.ok is False and r_403.sin_permiso_escritura is True and r_403.http_status == 403
