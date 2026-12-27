@@ -125,13 +125,25 @@ class _MockFudoHandler(BaseHTTPRequestHandler):
                     400,
                     {"errors": [{"status": 400, "source": {"pointer": "root"}, "detail": "root is missing required keys: data"}]},
                 )
-            if not isinstance(payload.get("data"), dict):
+            data = payload.get("data")
+            if not isinstance(data, dict):
                 return self._send(400, {"errors": [{"detail": "missing data"}]})
-            return self._send(200, {"data": payload["data"]})
+            if data.get("type") != "Ingredient":
+                return self._send(
+                    400,
+                    {"errors": [{"status": 400, "source": {"pointer": "/data/type"}, "detail": "property '/data/type' is not one of: [\"Ingredient\"]"}]},
+                )
+            return self._send(200, {"data": data})
         if self.path == "/v1alpha1/products/p_vnd_only":
             if ct != "application/vnd.api+json":
                 return self._send(415, {"errors": [{"status": 415, "detail": "Unsupported Media Type"}]})
-            return self._send(200, {"data": payload.get("data", {})})
+            data = payload.get("data") or {}
+            if data.get("type") != "Product":
+                return self._send(
+                    400,
+                    {"errors": [{"status": 400, "source": {"pointer": "/data/type"}, "detail": "property '/data/type' is not one of: [\"Product\"]"}]},
+                )
+            return self._send(200, {"data": data})
         if self.path == "/v1alpha1/products/p403":
             return self._send(403, {"error": "forbidden"})
         return self._send(404, {"error": "not found"})
@@ -165,10 +177,12 @@ def test_fudo_api_jwt_get_patch_y_403_local_http():
 
         r_ok = cli.actualizar_item_stock("ingredient", "i1", stock=20.0, costo=1600.0)
         assert r_ok.ok is True and r_ok.estado == "aplicado_api"
+        assert r_ok.respuesta["data"]["type"] == "Ingredient"
         assert r_ok.respuesta["data"]["attributes"] == {"stock": 20.0, "cost": 1600.0}
 
         r_vnd = cli.actualizar_item_stock("product", "p_vnd_only", stock=0.0)
         assert r_vnd.ok is True and r_vnd.estado == "aplicado_api"
+        assert r_vnd.respuesta["data"]["type"] == "Product"
 
         r_403 = cli.actualizar_item_stock("product", "p403", stock=5.0)
         assert r_403.ok is False and r_403.sin_permiso_escritura is True and r_403.http_status == 403

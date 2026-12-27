@@ -2,6 +2,10 @@
 
 All notable changes to **FudoExtractor** are documented in this file.
 
+## [2.5.10] - 2026-12-26
+### Fixed
+- **Fudo API `PATCH` JSON:API resource type**: Updated `ClienteFudoAPI.actualizar_item_stock` to send PascalCase singular `data.type` (`"Product"` / `"Ingredient"`) instead of lowercase (`"product"` / `"ingredient"`), matching Fudo API validation (`HTTP 400: property '/data/type' is not one of: ["Product"]`). Also aligned the mock response and regression tests in `pruebas/unit/test_fudo_api_inventario.py`.
+
 ## [2.5.9] - 2026-12-26
 ### Fixed
 - **Fudo API `PATCH` stock update (`HTTP 400: root is missing required keys: data`)**: Switched `ClienteFudoAPI.actualizar_item_stock` to send `Content-Type: application/json` and `Accept: application/json` first (with automatic fallback retry to `application/vnd.api+json` on `HTTP 415` or missing-`data` / media-type `400`), added `ensure_ascii=True` JSON encoding in `_request_json` for Windows `curl.exe` compatibility, and included the used `Content-Type` in error messages.

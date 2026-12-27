@@ -1118,6 +1118,7 @@ class ClienteFudoAPI:
     ) -> ResultadoPatchFudo:
         """Envía PATCH JSON:API a /ingredients/{id} o /products/{id} (o simula en Modo Mock)."""
         tipo = "ingredient" if fudo_tipo == "ingredient" else "product"
+        jsonapi_type = "Ingredient" if tipo == "ingredient" else "Product"
         endpoint_seg = "ingredients" if tipo == "ingredient" else "products"
         attrs: Dict[str, Any] = {}
         if stock is not None:
@@ -1155,7 +1156,7 @@ class ClienteFudoAPI:
                 estado="simulado_mock",
                 http_status=200,
                 mensaje=f"Actualización simulada en Modo Mock ({datetime.now().strftime('%H:%M:%S')}).",
-                respuesta={"data": {"type": tipo, "id": str(fudo_id), "attributes": attrs}},
+                respuesta={"data": {"type": jsonapi_type, "id": str(fudo_id), "attributes": attrs}},
             )
 
         if not self.tiene_credenciales:
@@ -1171,7 +1172,7 @@ class ClienteFudoAPI:
         url = f"{self.api_url}/{endpoint_seg}/{urllib.parse.quote(str(fudo_id))}"
         body = {
             "data": {
-                "type": tipo,
+                "type": jsonapi_type,
                 "id": str(fudo_id),
                 "attributes": attrs,
             }
