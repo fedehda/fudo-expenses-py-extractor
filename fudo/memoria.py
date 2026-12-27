@@ -462,6 +462,18 @@ class Memoria:
                         nombres.add(val)
         return sorted(nombres, key=str.lower)
 
+    def listar_nombres_articulos(self, limite: int = 1000) -> List[str]:
+        """Devuelve nombres únicos de artículos registrados históricamente, ordenados alfabéticamente."""
+        with self._conn() as c:
+            rows = c.execute("""
+                SELECT DISTINCT TRIM(producto_original) AS desc_limpia
+                FROM articulos_historico
+                WHERE producto_original IS NOT NULL AND TRIM(producto_original) != ''
+                ORDER BY desc_limpia COLLATE NOCASE ASC
+                LIMIT ?
+            """, (limite,)).fetchall()
+            return [r["desc_limpia"] for r in rows if r["desc_limpia"]]
+
     def consultar_senales_proveedor(self, pid: int) -> List[Dict[str, Any]]:
         """Devuelve la lista detallada de señales aprendidas para un proveedor."""
         with self._conn() as c:

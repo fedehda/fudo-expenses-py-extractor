@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from .combobox_buscable import ComboboxBuscable
 from .precios import inferir_precio_unitario, normalizar_dict_articulo
 from .validaciones import parsear_monto_ar
 
@@ -23,7 +24,12 @@ def _fmt_dinero(val: Optional[float]) -> str:
 class _DialogoLineaArticulo(tk.Toplevel):
     """Diálogo modal para agregar o editar un renglón de producto dentro de un ticket."""
 
-    def __init__(self, parent: tk.Misc, articulo: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        parent: tk.Misc,
+        articulo: Optional[Dict[str, Any]] = None,
+        sugerencias_articulos: Optional[Iterable[str]] = None,
+    ):
         super().__init__(parent)
         self.resultado: Optional[Dict[str, Any]] = None
         es_edicion = articulo is not None
@@ -54,7 +60,14 @@ class _DialogoLineaArticulo(tk.Toplevel):
         frm.pack(fill="both", expand=True)
 
         ttk.Label(frm, text="Descripción *:").grid(row=0, column=0, sticky="w", pady=4)
-        ent_desc = ttk.Entry(frm, textvariable=self.var_desc, width=38)
+        sug_list = list(sugerencias_articulos or [])
+        ent_desc = ComboboxBuscable(
+            frm,
+            textvariable=self.var_desc,
+            values=sug_list,
+            permitir_nuevo=True,
+            width=36,
+        )
         ent_desc.grid(row=0, column=1, columnspan=2, sticky="ew", pady=4)
 
         ttk.Label(frm, text="Cantidad:").grid(row=1, column=0, sticky="w", pady=4)
@@ -209,6 +222,7 @@ class EditorArticulosTicket(ttk.LabelFrame):
         on_cambio: Optional[Callable[[], None]] = None,
         on_aplicar_monto: Optional[Callable[[float], None]] = None,
         on_importar_comentario: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+        get_sugerencias_articulos: Optional[Callable[[], List[str]]] = None,
         text: str = " Productos del Comprobante ",
     ):
         super().__init__(parent, text=text, padding=6)
@@ -216,6 +230,7 @@ class EditorArticulosTicket(ttk.LabelFrame):
         self.on_cambio = on_cambio
         self.on_aplicar_monto = on_aplicar_monto
         self.on_importar_comentario = on_importar_comentario
+        self.get_sugerencias_articulos = get_sugerencias_articulos
 
         self._articulos: List[Dict[str, Any]] = []
         self._construir_ui()
@@ -372,8 +387,19 @@ class EditorArticulosTicket(ttk.LabelFrame):
                 indices.append(idx)
         return sorted(indices)
 
+    def _sugerencias_actuales(self) -> List[str]:
+        if not self.get_sugerencias_articulos:
+            return []
+        try:
+            return list(self.get_sugerencias_articulos() or [])
+        except Exception:
+            return []
+
     def _agregar(self):
-        dlg = _DialogoLineaArticulo(self.winfo_toplevel())
+        dlg = _DialogoLineaArticulo(
+            self.winfo_toplevel(),
+            sugerencias_articulos=self._sugerencias_actuales(),
+        )
         self.wait_window(dlg)
         if dlg.resultado is None:
             return
@@ -388,7 +414,11 @@ class EditorArticulosTicket(ttk.LabelFrame):
             messagebox.showinfo("Sin selección", "Seleccioná un producto de la tabla para editar.", parent=self)
             return
         idx = sel[0]
-        dlg = _DialogoLineaArticulo(self.winfo_toplevel(), articulo=self._articulos[idx])
+        dlg = _DialogoLineaArticulo(
+            self.winfo_toplevel(),
+            articulo=self._articulos[idx],
+            sugerencias_articulos=self._sugerencias_actuales(),
+        )
         self.wait_window(dlg)
         if dlg.resultado is None:
             return

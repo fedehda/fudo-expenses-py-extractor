@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
 
+from .combobox_buscable import ComboboxBuscable
 from .memoria import Memoria
 from .planificacion import (
     EstadisticaArticuloPedido,
@@ -212,7 +213,13 @@ class TabPlanificacionPedidos(ttk.Frame):
 
         ttk.Label(bar, text="Proveedor:").pack(side="left")
         self.var_art_prov = tk.StringVar(value="Todos")
-        self.cmb_art_prov = ttk.Combobox(bar, textvariable=self.var_art_prov, state="readonly", width=22)
+        self.cmb_art_prov = ComboboxBuscable(
+            bar,
+            textvariable=self.var_art_prov,
+            permitir_nuevo=False,
+            valor_vacio_default="Todos",
+            width=22,
+        )
         self.cmb_art_prov.pack(side="left", padx=(4, 10))
         self.cmb_art_prov.bind("<<ComboboxSelected>>", lambda _e: self._repintar_articulos())
 

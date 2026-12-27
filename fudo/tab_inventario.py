@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
 
+from .combobox_buscable import ComboboxBuscable
 from .fudo_api import ClienteFudoAPI, ResultadoPatchFudo
 from .inventario import (
     PreviewAjusteCompra,
@@ -68,7 +69,13 @@ class _DialogoVincularArticulo(tk.Toplevel):
 
         ttk.Label(frm, text="Ítem en Fudo *:").grid(row=1, column=0, sticky="w", pady=4)
         self.var_item = tk.StringVar()
-        self.cmb_item = ttk.Combobox(frm, textvariable=self.var_item, values=self._opciones, width=44)
+        self.cmb_item = ComboboxBuscable(
+            frm,
+            textvariable=self.var_item,
+            values=self._opciones,
+            permitir_nuevo=True,
+            width=44,
+        )
         self.cmb_item.grid(row=1, column=1, sticky="ew", padx=6, pady=4)
 
         ttk.Label(frm, text="Factor conversión:").grid(row=2, column=0, sticky="w", pady=4)
@@ -406,7 +413,12 @@ class TabInventarioFudo(ttk.Frame):
 
         ttk.Label(form, text="Ítem Fudo:").grid(row=0, column=0, sticky="w", pady=3)
         self.var_cnt_item = tk.StringVar()
-        self.cmb_cnt_item = ttk.Combobox(form, textvariable=self.var_cnt_item, width=42)
+        self.cmb_cnt_item = ComboboxBuscable(
+            form,
+            textvariable=self.var_cnt_item,
+            permitir_nuevo=True,
+            width=42,
+        )
         self.cmb_cnt_item.grid(row=0, column=1, columnspan=3, sticky="ew", padx=6, pady=3)
         self.cmb_cnt_item.bind("<<ComboboxSelected>>", lambda _e: self._actualizar_preview_conteo())
 

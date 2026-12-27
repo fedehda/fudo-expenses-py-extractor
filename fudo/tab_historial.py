@@ -9,6 +9,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
 
 from .catalogo import CatalogoFudo
+from .combobox_buscable import ComboboxBuscable
 from .editor_articulos import EditorArticulosTicket
 from .excel import GestorExcel
 from .fechas import analizar_correlatividad
@@ -210,7 +211,7 @@ class DialogoEditarComprobante(tk.Toplevel):
         row_idx += 1
 
         ttk.Label(form, text="Proveedor:").grid(row=row_idx, column=0, sticky="w", pady=3)
-        ttk.Combobox(form, textvariable=self.v_prov, values=provs, width=36).grid(
+        ComboboxBuscable(form, textvariable=self.v_prov, values=provs, permitir_nuevo=True, width=36).grid(
             row=row_idx, column=1, sticky="ew", padx=6, pady=3
         )
         row_idx += 1
@@ -274,6 +275,7 @@ class DialogoEditarComprobante(tk.Toplevel):
                 self.txt_comentario.get("1.0", "end").strip(),
                 monto_total=parsear_monto_ar(self.v_monto.get()) or 0.0,
             ),
+            get_sugerencias_articulos=self.memoria.listar_nombres_articulos,
         )
         self.editor_articulos.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(8, 4))
         row_idx += 1
@@ -442,7 +444,13 @@ class TabHistorialCalendario(ttk.Frame):
 
         ttk.Label(top, text="Proveedor:").pack(side="left", padx=(0, 4))
         self.var_filtro_prov = tk.StringVar(value="Todos los proveedores")
-        self.combo_prov = ttk.Combobox(top, textvariable=self.var_filtro_prov, state="readonly", width=32)
+        self.combo_prov = ComboboxBuscable(
+            top,
+            textvariable=self.var_filtro_prov,
+            permitir_nuevo=False,
+            valor_vacio_default="Todos los proveedores",
+            width=32,
+        )
         self.combo_prov.pack(side="left", padx=4)
         self.combo_prov.bind("<<ComboboxSelected>>", lambda _e: self.refrescar())
 

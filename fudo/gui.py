@@ -26,6 +26,7 @@ from .actualizador import (
     lanzar_actualizacion_windows,
 )
 from .catalogo import CatalogoFudo
+from .combobox_buscable import ComboboxBuscable
 from .config import APP_VERSION, BASE_DIR, Config, clave_valida
 from .dialogo_precios import DialogoAuditarEscala, DialogoUnificarProductos
 from .excel import GestorExcel, aprender_de_excel
@@ -412,8 +413,13 @@ class FudoExtractorGUI:
         lbl_prov.grid(row=2, column=0, sticky="w", pady=4)
         self.var_fijar_prov = tk.StringVar(value="")
         lista_provs = ["(Automático - detectar de cada ticket)"] + sorted(self.catalogo.proveedores)
-        self.combo_lote_prov = ttk.Combobox(opts_frame, textvariable=self.var_fijar_prov,
-                                             values=lista_provs, width=51)
+        self.combo_lote_prov = ComboboxBuscable(
+            opts_frame,
+            textvariable=self.var_fijar_prov,
+            values=lista_provs,
+            permitir_nuevo=True,
+            width=51,
+        )
         self.combo_lote_prov.current(0)
         self.combo_lote_prov.grid(row=2, column=1, padx=6, pady=4, sticky="ew")
 
@@ -865,8 +871,13 @@ class FudoExtractorGUI:
 
         lista_provs = sorted(list(set(self.catalogo.proveedores)))
         self.var_entrenar_prov = tk.StringVar()
-        self.combo_entrenar_prov = ttk.Combobox(top_frame, textvariable=self.var_entrenar_prov,
-                                                values=lista_provs, width=32)
+        self.combo_entrenar_prov = ComboboxBuscable(
+            top_frame,
+            textvariable=self.var_entrenar_prov,
+            values=lista_provs,
+            permitir_nuevo=True,
+            width=32,
+        )
         self.combo_entrenar_prov.grid(row=0, column=1, padx=6, pady=4, sticky="w")
         self.combo_entrenar_prov.bind("<<ComboboxSelected>>", lambda _: self._on_proveedor_entrenamiento_cambiado())
 
@@ -1279,7 +1290,13 @@ class FudoExtractorGUI:
 
         lbl_pv = ttk.Label(top_frame, text="Proveedor:")
         lbl_pv.grid(row=0, column=2, padx=6, sticky="w")
-        self.combo_prov_filtro = ttk.Combobox(top_frame, values=["Todos"], state="readonly", width=18)
+        self.combo_prov_filtro = ComboboxBuscable(
+            top_frame,
+            values=["Todos"],
+            permitir_nuevo=False,
+            valor_vacio_default="Todos",
+            width=18,
+        )
         self.combo_prov_filtro.set("Todos")
         self.combo_prov_filtro.bind("<<ComboboxSelected>>", lambda _: self._filtrar_precios())
         self.combo_prov_filtro.grid(row=0, column=3, padx=4, sticky="w")
@@ -1588,12 +1605,17 @@ class FudoExtractorGUI:
         f_grid.pack(fill="both", expand=True)
 
         ttk.Label(f_grid, text="Descripción / Producto:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=4)
-        ent_desc = ttk.Entry(f_grid, width=32)
+        arts_sug = self.memoria.listar_nombres_articulos()
+        ent_desc = ComboboxBuscable(f_grid, values=arts_sug, permitir_nuevo=True, width=30)
         ent_desc.insert(0, prod_val)
         ent_desc.grid(row=0, column=1, padx=6, pady=4, sticky="ew")
 
         ttk.Label(f_grid, text="Proveedor:").grid(row=1, column=0, sticky="w", pady=4)
-        ent_prov = ttk.Entry(f_grid, width=32)
+        provs_sug = sorted(
+            set(self.catalogo.proveedores) | set(self.memoria.listar_nombres_proveedores()),
+            key=str.lower,
+        )
+        ent_prov = ComboboxBuscable(f_grid, values=provs_sug, permitir_nuevo=True, width=30)
         ent_prov.insert(0, prov_val)
         ent_prov.grid(row=1, column=1, padx=6, pady=4, sticky="ew")
 
@@ -1783,7 +1805,7 @@ class FudoExtractorGUI:
         lbl = ttk.Label(top_f, text="Seleccionar Proveedor:", font=("Segoe UI", 9, "bold"))
         lbl.pack(side="left", padx=4)
 
-        self.combo_ficha_prov = ttk.Combobox(top_f, state="readonly", width=28)
+        self.combo_ficha_prov = ComboboxBuscable(top_f, permitir_nuevo=False, width=28)
         self.combo_ficha_prov.pack(side="left", padx=6)
         self.combo_ficha_prov.bind("<<ComboboxSelected>>", lambda _: self._cargar_ficha_proveedor())
 

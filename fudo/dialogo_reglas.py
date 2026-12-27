@@ -4,6 +4,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
 
 from .catalogo import CatalogoFudo
+from .combobox_buscable import ComboboxBuscable
 from .memoria import Memoria
 from .reglas import (
     ACCIONES_CATALOGO,
@@ -294,7 +295,13 @@ class DialogoEditorRegla(tk.Toplevel):
         cb_tipo = ttk.Combobox(row, textvariable=var_tipo, values=[lbl for _k, lbl in ACCIONES_CATALOGO], state="readonly", width=36)
         cb_tipo.pack(side="left", padx=(0, 4))
 
-        cb_val = ttk.Combobox(row, textvariable=var_val, values=self._opciones_para_accion(tipo_key), width=34)
+        cb_val = ComboboxBuscable(
+            row,
+            textvariable=var_val,
+            values=self._opciones_para_accion(tipo_key),
+            permitir_nuevo=True,
+            width=34,
+        )
         cb_val.pack(side="left", fill="x", expand=True, padx=4)
 
         def _on_tipo_cambio(_e=None):

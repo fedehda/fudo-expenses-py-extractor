@@ -8,6 +8,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
 
 from .catalogo import CatalogoFudo
+from .combobox_buscable import ComboboxBuscable
 from .dialogo_reglas import DialogoEditorRegla, prefill_desde_resultado
 from .editor_articulos import EditorArticulosTicket
 from .huella import senales_de
@@ -316,7 +317,13 @@ class DialogoRevisionComprobante(tk.Toplevel):
             key=str.lower,
         )
         self.var_proveedor = tk.StringVar(value=fila.get("proveedor", ""))
-        self.combo_prov = ttk.Combobox(form, textvariable=self.var_proveedor, values=provs_combinados, width=38)
+        self.combo_prov = ComboboxBuscable(
+            form,
+            textvariable=self.var_proveedor,
+            values=provs_combinados,
+            permitir_nuevo=True,
+            width=38,
+        )
         self.combo_prov.grid(row=row_idx, column=1, sticky="ew", padx=6, pady=4)
         self.combo_prov.bind("<<ComboboxSelected>>", lambda _e: self._on_proveedor_elegido())
         row_idx += 1
@@ -490,6 +497,7 @@ class DialogoRevisionComprobante(tk.Toplevel):
                 self.txt_comentario.get("1.0", "end").strip(),
                 monto_total=_parsear_importe_ui(self.var_monto.get()) or 0.0,
             ),
+            get_sugerencias_articulos=self.memoria.listar_nombres_articulos,
         )
         self.editor_articulos.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(6, 4))
         row_idx += 1

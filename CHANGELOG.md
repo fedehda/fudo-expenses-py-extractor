@@ -2,6 +2,13 @@
 
 All notable changes to **FudoExtractor** are documented in this file.
 
+## [2.5.8] - 2026-12-26
+### Added
+- **Searchable dropdowns for providers & articles (`ComboboxBuscable`)**: Added `fudo/combobox_buscable.py` with accent- and case-insensitive substring/multi-word search, ranked results, modal-safe floating suggestion popup (`place()` + `lift()`), keyboard navigation, and `permitir_nuevo=False` support replacing `state="readonly"` filters.
+- **Provider search**: Enabled live search across batch provider, training provider, price-history provider filter, provider card selector, historical article editor, review popup, edit-receipt dialog, calendar provider filter, article-frequency provider filter, and rule action values.
+- **Article & Fudo item search**: Added `Memoria.listar_nombres_articulos()` and enabled live search in ticket line-item editing (`editor_articulos.py`), historical article editing (`gui.py`), Fudo stock-mapping dialog, and physical stock-count selector (`tab_inventario.py`).
+- Added unit tests in `pruebas/unit/test_combobox_buscable.py`.
+
 ## [2.5.7] - 2026-12-25
 ### Added
 - **Non-destructive automatic image rotation**: Added `rotacion_grados` (`0` / `90` / `180` / `270` clockwise) across `ExtraccionComprobante` (`fudo/esquema.py`), AI prompt (`fudo/extractores.py`), `normalizar_rotacion_grados` / `detectar_rotacion_local` Tesseract OSD fallback (`fudo/imagen.py`), SQLite migration & helpers (`fudo/memoria.py`), and `RouterTickets` (`fudo/router.py`), preserving original file SHA-256 hashes for duplicate detection.
