@@ -366,8 +366,8 @@ class FudoExtractorGUI:
         except Exception:
             pass
         try:
-            umbral = self.var_umbral.get() if hasattr(self, "var_umbral") else 10.0
-            n_alertas = len(self.memoria.consultar_alertas_aumento(umbral_pct=umbral))
+            umbral = self._leer_umbral_alertas()
+            n_alertas = len(self.memoria.consultar_alertas_aumento(umbral_pct=umbral, excluir_escala=True))
             self.sidebar.set_badge("alertas", n_alertas, color="#C0392B")
         except Exception:
             pass
@@ -1433,8 +1433,8 @@ class FudoExtractorGUI:
                                  command=self._eliminar_articulo_seleccionado)
         btn_del_art.pack(side="left", padx=4)
 
-    def _rango_periodo_precios(self) -> Tuple[Optional[str], Optional[str]]:
-        sel = self.combo_periodo_precios.get() if hasattr(self, "combo_periodo_precios") else "Todo el historial"
+    @staticmethod
+    def _rango_periodo_desde_etiqueta(sel: str) -> Tuple[Optional[str], Optional[str]]:
         hoy = date.today()
         if sel == "Últimos 7 días":
             return (hoy - timedelta(days=7)).isoformat(), hoy.isoformat()
@@ -1445,6 +1445,10 @@ class FudoExtractorGUI:
         if sel == "Este mes":
             return hoy.replace(day=1).isoformat(), hoy.isoformat()
         return None, None
+
+    def _rango_periodo_precios(self) -> Tuple[Optional[str], Optional[str]]:
+        sel = self.combo_periodo_precios.get() if hasattr(self, "combo_periodo_precios") else "Todo el historial"
+        return self._rango_periodo_desde_etiqueta(sel)
 
     def _abrir_auditoria_escala(self):
         dlg = DialogoAuditarEscala(self.root, self.memoria, on_actualizado=self._cargar_datos_precios)
@@ -1470,16 +1474,22 @@ class FudoExtractorGUI:
         if self.memoria.escalar_articulo_historico(art_id, factor):
             prod_sel = self.tree_resumen.selection()
             self._filtrar_precios()
+            if hasattr(self, "tree_alertas"):
+                self._cargar_alertas()
             if prod_sel and prod_sel[0] in self.tree_resumen.get_children():
                 self.tree_resumen.selection_set(prod_sel[0])
                 self._on_producto_seleccionado(None)
 
     def _cargar_datos_precios(self):
-        # Actualizar lista de proveedores en combo
+        # Actualizar lista de proveedores en combos de precios y alertas
         provs = ["Todos"] + self.memoria.listar_proveedores_con_articulos()
         self.combo_prov_filtro["values"] = provs
+        if hasattr(self, "combo_alerta_prov"):
+            self.combo_alerta_prov["values"] = provs
 
         self._filtrar_precios()
+        if hasattr(self, "tree_alertas"):
+            self._cargar_alertas()
 
     def _filtrar_precios(self):
         txt_buscar = self.var_buscar_prod.get().strip()
@@ -1720,26 +1730,105 @@ class FudoExtractorGUI:
     # =========================================================================
     # PESTAÑA 3: ALERTAS DE AUMENTO
     # =========================================================================
+    def _leer_umbral_alertas(self) -> float:
+        if not hasattr(self, "var_umbral"):
+            return 10.0
+        try:
+            raw = float(self.var_umbral.get())
+            return max(0.0, raw)
+        except (tk.TclError, ValueError, TypeError):
+            return 10.0
+
     def _construir_tab_alertas(self):
         frame = self.tab_alertas
 
-        top_f = ttk.Frame(frame, padding=8)
-        top_f.pack(fill="x", padx=10, pady=4)
+        top_f = ttk.LabelFrame(frame, text=" Filtros de Alertas de Aumento ", padding=8)
+        top_f.pack(fill="x", padx=10, pady=(8, 4))
 
-        lbl = ttk.Label(top_f, text="Umbral mínimo de aumento (%):", font=("Segoe UI", 9, "bold"))
-        lbl.pack(side="left", padx=4)
+        ttk.Label(top_f, text="Buscar Producto:").grid(row=0, column=0, padx=4, sticky="w")
+        self.var_alerta_buscar = tk.StringVar()
+        self.var_alerta_buscar.trace_add("write", lambda *_: self._cargar_alertas())
+        ttk.Entry(top_f, textvariable=self.var_alerta_buscar, width=22).grid(row=0, column=1, padx=4, sticky="w")
 
+        ttk.Label(top_f, text="Proveedor:").grid(row=0, column=2, padx=(10, 4), sticky="w")
+        self.combo_alerta_prov = ComboboxBuscable(
+            top_f,
+            values=["Todos"] + self.memoria.listar_proveedores_con_articulos(),
+            permitir_nuevo=False,
+            valor_vacio_default="Todos",
+            width=22,
+        )
+        self.combo_alerta_prov.set("Todos")
+        self.combo_alerta_prov.bind("<<ComboboxSelected>>", lambda _e: self._cargar_alertas())
+        self.combo_alerta_prov.grid(row=0, column=3, padx=4, sticky="w")
+
+        ttk.Label(top_f, text="Período:").grid(row=0, column=4, padx=(10, 4), sticky="w")
+        self.combo_alerta_periodo = ttk.Combobox(
+            top_f,
+            values=["Todo el historial", "Últimos 7 días", "Últimos 30 días", "Últimos 90 días", "Este mes"],
+            state="readonly",
+            width=16,
+        )
+        self.combo_alerta_periodo.set("Todo el historial")
+        self.combo_alerta_periodo.bind("<<ComboboxSelected>>", lambda _e: self._cargar_alertas())
+        self.combo_alerta_periodo.grid(row=0, column=5, padx=4, sticky="w")
+
+        ttk.Label(top_f, text="Umbral (%):", font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=6, padx=(10, 4), sticky="w"
+        )
         self.var_umbral = tk.DoubleVar(value=10.0)
-        spin_umbral = ttk.Spinbox(top_f, from_=1.0, to=100.0, increment=5.0, textvariable=self.var_umbral, width=6)
-        spin_umbral.pack(side="left", padx=6)
+        spin_umbral = ttk.Spinbox(
+            top_f,
+            from_=1.0,
+            to=200.0,
+            increment=5.0,
+            textvariable=self.var_umbral,
+            width=6,
+            command=self._cargar_alertas,
+        )
+        spin_umbral.bind("<Return>", lambda _e: self._cargar_alertas())
+        spin_umbral.bind("<FocusOut>", lambda _e: self._cargar_alertas())
+        spin_umbral.grid(row=0, column=7, padx=4, sticky="w")
 
-        btn_filtrar = ttk.Button(top_f, text="Filtrar Alertas", style="Action.TButton",
-                                 command=self._cargar_alertas)
-        btn_filtrar.pack(side="left", padx=6)
+        self.var_alerta_omitir_escala = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            top_f,
+            text="Omitir posibles errores de escala (×100 / ×1000)",
+            variable=self.var_alerta_omitir_escala,
+            command=self._cargar_alertas,
+        ).grid(row=1, column=0, columnspan=4, padx=4, pady=(6, 0), sticky="w")
+
+        btns_al = ttk.Frame(top_f)
+        btns_al.grid(row=1, column=4, columnspan=4, padx=4, pady=(6, 0), sticky="e")
+        ttk.Button(btns_al, text="Filtrar", style="Action.TButton", command=self._cargar_alertas).pack(
+            side="left", padx=2
+        )
+        ttk.Button(btns_al, text="Limpiar", style="Action.TButton", command=self._limpiar_filtros_alertas).pack(
+            side="left", padx=2
+        )
+        ttk.Button(btns_al, text="🔄 Refrescar", style="Action.TButton", command=self._cargar_datos_precios).pack(
+            side="left", padx=2
+        )
+        ttk.Button(btns_al, text="🔧 Auditar ×100", style="Action.TButton", command=self._abrir_auditoria_escala).pack(
+            side="left", padx=2
+        )
+
+        self.lbl_alertas_resumen = tk.Label(
+            frame,
+            text="",
+            bg="#F8F9F9",
+            fg="#1B4F72",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.lbl_alertas_resumen.pack(fill="x", padx=12, pady=(2, 2))
 
         # Tabla de Alertas
+        cont_al = ttk.Frame(frame)
+        cont_al.pack(fill="both", expand=True, padx=10, pady=(2, 6))
+
         cols = ("producto", "proveedor", "precio_ant", "precio_nuevo", "dif_pesos", "aumento_pct", "fecha")
-        self.tree_alertas = ttk.Treeview(frame, columns=cols, show="headings", selectmode="browse")
+        self.tree_alertas = ttk.Treeview(cont_al, columns=cols, show="headings", selectmode="browse")
 
         self.tree_alertas.heading("producto", text="Producto")
         self.tree_alertas.heading("proveedor", text="Proveedor que Aumentó")
@@ -1757,26 +1846,85 @@ class FudoExtractorGUI:
         self.tree_alertas.column("aumento_pct", width=100, anchor="center")
         self.tree_alertas.column("fecha", width=100, anchor="center")
 
-        scroll_y = ttk.Scrollbar(frame, orient="vertical", command=self.tree_alertas.yview)
+        scroll_y = ttk.Scrollbar(cont_al, orient="vertical", command=self.tree_alertas.yview)
         self.tree_alertas.configure(yscrollcommand=scroll_y.set)
 
-        self.tree_alertas.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=6)
-        scroll_y.pack(side="right", fill="y", padx=(0, 10), pady=6)
+        self.tree_alertas.pack(side="left", fill="both", expand=True)
+        scroll_y.pack(side="right", fill="y")
 
         self.tree_alertas.tag_configure("alerta", foreground="#922B21", background="#FADBD8", font=("Segoe UI", 9, "bold"))
+        self.tree_alertas.tag_configure("escala", foreground="#7D6608", background="#FCF3CF", font=("Segoe UI", 9, "italic"))
+        self.tree_alertas.bind("<Double-1>", self._ir_a_producto_desde_alerta)
 
         self._cargar_alertas()
 
+    def _limpiar_filtros_alertas(self):
+        if hasattr(self, "var_alerta_buscar"):
+            self.var_alerta_buscar.set("")
+        if hasattr(self, "combo_alerta_prov"):
+            self.combo_alerta_prov.set("Todos")
+        if hasattr(self, "combo_alerta_periodo"):
+            self.combo_alerta_periodo.set("Todo el historial")
+        if hasattr(self, "var_umbral"):
+            self.var_umbral.set(10.0)
+        if hasattr(self, "var_alerta_omitir_escala"):
+            self.var_alerta_omitir_escala.set(True)
+        self._cargar_alertas()
+
+    def _ir_a_producto_desde_alerta(self, _event=None):
+        sel = self.tree_alertas.selection()
+        if not sel:
+            return
+        vals = self.tree_alertas.item(sel[0], "values")
+        if not vals:
+            return
+        prod_nombre = str(vals[0] or "").strip()
+        if not prod_nombre:
+            return
+        self.sidebar.seleccionar("precios", notificar=True)
+        if hasattr(self, "var_buscar_prod"):
+            self.var_buscar_prod.set(prod_nombre)
+            self._filtrar_precios()
+            hijos = self.tree_resumen.get_children()
+            if hijos:
+                self.tree_resumen.selection_set(hijos[0])
+                self._on_producto_seleccionado(None)
+
     def _cargar_alertas(self):
+        if not hasattr(self, "tree_alertas"):
+            return
         for it in self.tree_alertas.get_children():
             self.tree_alertas.delete(it)
 
-        umbral = self.var_umbral.get()
-        alertas = self.memoria.consultar_alertas_aumento(umbral_pct=umbral)
+        umbral = self._leer_umbral_alertas()
+        filtro_texto = self.var_alerta_buscar.get().strip() if hasattr(self, "var_alerta_buscar") else ""
+        filtro_prov = self.combo_alerta_prov.get().strip() if hasattr(self, "combo_alerta_prov") else "Todos"
+        sel_per = self.combo_alerta_periodo.get() if hasattr(self, "combo_alerta_periodo") else "Todo el historial"
+        desde_iso, hasta_iso = self._rango_periodo_desde_etiqueta(sel_per)
+        omitir_esc = bool(self.var_alerta_omitir_escala.get()) if hasattr(self, "var_alerta_omitir_escala") else True
+
+        alertas, omitidas_escala = self.memoria.clasificar_alertas_aumento(
+            umbral_pct=umbral,
+            filtro_texto=filtro_texto or None,
+            filtro_proveedor=filtro_prov or None,
+            desde_iso=desde_iso,
+            hasta_iso=hasta_iso,
+            excluir_escala=omitir_esc,
+        )
+
+        # Contar productos con anomalías ya aisladas por _filtrar_outliers_escala en el mismo filtro
+        resumenes_filtro = self.memoria.consultar_resumen_productos(
+            filtro_texto=filtro_texto or None,
+            filtro_proveedor=filtro_prov or None,
+            desde_iso=desde_iso,
+            hasta_iso=hasta_iso,
+        )
+        anomalias_aisladas = sum(1 for r in resumenes_filtro if r.cantidad_anomalias > 0)
 
         for r in alertas:
             p_ant = r.precio_anterior or 0.0
             dif = r.ultimo_precio - p_ant
+            tag = "escala" if (not omitir_esc and r.variacion_pct >= 4900.0) else "alerta"
 
             self.tree_alertas.insert(
                 "", "end",
@@ -1789,8 +1937,18 @@ class FudoExtractorGUI:
                     f"+{r.variacion_pct:.1f}%",
                     r.ultima_fecha
                 ),
-                tags=("alerta",)
+                tags=(tag,)
             )
+
+        if hasattr(self, "lbl_alertas_resumen"):
+            partes = [f"Mostrando {len(alertas)} alertas (≥ {umbral:g}%)"]
+            if omitidas_escala:
+                partes.append(f"⚠ {len(omitidas_escala)} omitidas por posible escala (×100 / ×1000)")
+            if anomalias_aisladas:
+                partes.append(f"⚠ {anomalias_aisladas} productos con precios atípicos aislados para Auditar ×100")
+            partes.append("Doble clic para editar en Histórico de Precios")
+            self.lbl_alertas_resumen.configure(text=" | ".join(partes))
+
         self._actualizar_badges_sidebar()
 
     # =========================================================================

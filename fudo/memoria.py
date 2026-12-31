@@ -13,6 +13,7 @@ from .precios import (
     ItemHistorico,
     ResumenProducto,
     calcular_resumen_producto,
+    detectar_factor_escala_probable,
     inferir_precio_unitario,
     normalizar_dict_articulo,
     normalizar_producto,
@@ -1022,9 +1023,56 @@ class Memoria:
                 ) for r in rows
             ]
 
-    def consultar_alertas_aumento(self, umbral_pct: float = 10.0) -> List[ResumenProducto]:
-        resumenes = self.consultar_resumen_productos()
-        return [r for r in resumenes if r.variacion_pct >= umbral_pct and r.precio_anterior is not None]
+    def clasificar_alertas_aumento(
+        self,
+        umbral_pct: float = 10.0,
+        *,
+        filtro_texto: Optional[str] = None,
+        filtro_proveedor: Optional[str] = None,
+        desde_iso: Optional[str] = None,
+        hasta_iso: Optional[str] = None,
+        excluir_escala: bool = True,
+    ) -> Tuple[List[ResumenProducto], List[ResumenProducto]]:
+        """Devuelve ``(alertas_reales, omitidas_escala)`` filtrando diferencias ×100 / ×1000."""
+        resumenes = self.consultar_resumen_productos(
+            filtro_texto=filtro_texto,
+            filtro_proveedor=filtro_proveedor,
+            desde_iso=desde_iso,
+            hasta_iso=hasta_iso,
+        )
+        alertas: List[ResumenProducto] = []
+        omitidas_escala: List[ResumenProducto] = []
+        for r in resumenes:
+            if r.precio_anterior is None or r.variacion_pct < umbral_pct:
+                continue
+            es_escala = detectar_factor_escala_probable(r.precio_anterior, r.ultimo_precio) is not None
+            if es_escala and excluir_escala:
+                omitidas_escala.append(r)
+            else:
+                alertas.append(r)
+        alertas.sort(key=lambda x: x.variacion_pct, reverse=True)
+        omitidas_escala.sort(key=lambda x: x.variacion_pct, reverse=True)
+        return alertas, omitidas_escala
+
+    def consultar_alertas_aumento(
+        self,
+        umbral_pct: float = 10.0,
+        *,
+        filtro_texto: Optional[str] = None,
+        filtro_proveedor: Optional[str] = None,
+        desde_iso: Optional[str] = None,
+        hasta_iso: Optional[str] = None,
+        excluir_escala: bool = True,
+    ) -> List[ResumenProducto]:
+        alertas, _omitidas = self.clasificar_alertas_aumento(
+            umbral_pct=umbral_pct,
+            filtro_texto=filtro_texto,
+            filtro_proveedor=filtro_proveedor,
+            desde_iso=desde_iso,
+            hasta_iso=hasta_iso,
+            excluir_escala=excluir_escala,
+        )
+        return alertas
 
     def listar_proveedores_con_articulos(self) -> List[str]:
         with self._conn() as c:

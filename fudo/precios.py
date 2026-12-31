@@ -91,15 +91,41 @@ class ResumenProducto:
     cantidad_anomalias: int = 0
 
 
+def detectar_factor_escala_probable(
+    p_anterior: Optional[float],
+    p_nuevo: Optional[float],
+    tolerancia: float = 0.35,
+) -> Optional[int]:
+    """Devuelve 100 o 1000 si la diferencia entre dos precios parece un error de escala (ceros faltantes/sobrantes)."""
+    if p_anterior is None or p_nuevo is None:
+        return None
+    try:
+        a = float(p_anterior)
+        b = float(p_nuevo)
+    except (TypeError, ValueError):
+        return None
+    if a <= 0 or b <= 0:
+        return None
+    p_min, p_max = (a, b) if a <= b else (b, a)
+    razon = p_max / p_min
+    if abs(razon - 1000.0) / 1000.0 <= tolerancia:
+        return 1000
+    if abs(razon - 100.0) / 100.0 <= tolerancia:
+        return 100
+    if razon >= 50.0:
+        return 1000 if razon >= 400.0 else 100
+    return None
+
+
 def _filtrar_outliers_escala(con_precio: List[ItemHistorico]) -> Tuple[List[ItemHistorico], int]:
-    """Separa valores atípicos por error de escala (ej. ÷100 o ×100) para no arruinar métricas."""
+    """Separa valores atípicos por error de escala (ej. ÷100, ÷1000 o ×100) para no arruinar métricas."""
     ps = [float(it.precio_unitario) for it in con_precio if it.precio_unitario and float(it.precio_unitario) > 0]
     if len(ps) < 2:
         return con_precio, 0
 
     if len(ps) == 2:
         p_min, p_max = min(ps), max(ps)
-        if p_min > 0 and (p_max / p_min) >= 50.0 and p_min < 100.0:
+        if detectar_factor_escala_probable(p_min, p_max) is not None:
             limpios = [it for it in con_precio if float(it.precio_unitario or 0) > p_min]
             return (limpios, 1) if limpios else (con_precio, 0)
         return con_precio, 0
@@ -268,7 +294,11 @@ def exportar_historico_precios_excel(items_todos: List[ItemHistorico],
 
     fila_alerta = 2
     for r in resumenes:
-        if r.variacion_pct >= 10.0 and r.precio_anterior:
+        if (
+            r.variacion_pct >= 10.0
+            and r.precio_anterior
+            and detectar_factor_escala_probable(r.precio_anterior, r.ultimo_precio) is None
+        ):
             dif_pesos = r.ultimo_precio - r.precio_anterior
             ws_alertas.cell(row=fila_alerta, column=1, value=r.nombre_mostrar)
             ws_alertas.cell(row=fila_alerta, column=2, value=r.ultimo_proveedor)

@@ -2,6 +2,16 @@
 
 All notable changes to **FudoExtractor** are documented in this file.
 
+## [2.5.11] - 2026-12-31
+### Added
+- **Filters & live refresh in Price Increase Alerts (`Alertas de Aumento`)**: Added product search, searchable provider filter (`ComboboxBuscable`), period selector, threshold spinbox with live refresh, `Omitir posibles errores de escala (×100 / ×1000)` toggle (on by default), `Limpiar` / `Refrescar` / `Auditar ×100` buttons, summary bar, and double-click jump to **Histórico de Precios**.
+- Added `Memoria.clasificar_alertas_aumento()` and `detectar_factor_escala_probable()` (`fudo/precios.py`).
+- Added unit tests in `pruebas/unit/test_alertas_aumento.py`.
+
+### Fixed
+- **Exclude `×100` / `×1000` scale errors from price-increase alerts**: Removed the `p_min < 100.0` restriction in `_filtrar_outliers_escala()` for 2-purchase products, excluded scale jumps in `consultar_alertas_aumento()`, sidebar badge counts, and Excel exports (`Alertas de Aumento` sheet).
+- **Auto-refresh alerts on price edits**: `_cargar_datos_precios()` and `_escalar_articulo_seleccionado()` now automatically refresh `Alertas de Aumento` and its provider list/badge after editing, scaling, deleting, unifying, or auditing prices.
+
 ## [2.5.10] - 2026-12-26
 ### Fixed
 - **Fudo API `PATCH` JSON:API resource type**: Updated `ClienteFudoAPI.actualizar_item_stock` to send PascalCase singular `data.type` (`"Product"` / `"Ingredient"`) instead of lowercase (`"product"` / `"ingredient"`), matching Fudo API validation (`HTTP 400: property '/data/type' is not one of: ["Product"]`). Also aligned the mock response and regression tests in `pruebas/unit/test_fudo_api_inventario.py`.
